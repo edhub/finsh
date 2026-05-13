@@ -554,6 +554,48 @@ _finsh_try_path() {
     return 0
 }
 
+# ── Current directory file completion ──────────────────────────────────────────
+# Lists files/dirs/symlinks in the current directory (including dotfiles via D
+# qualifier).  Used as a fallback when subcommand/option completion produces no
+# results and the word doesn't look like a flag.
+# Returns 0 on success (candidates shown or single match filled), 1 on failure.
+_finsh_try_curdir() {
+    emulate -L zsh
+    setopt extendedglob nullglob
+    local _word="$1" _prefix="$2"
+    local -a names=( *(.DN) *(/DN) *(@DN) )
+    (( $#names )) || return 1
+
+    _finsh_filter "$_word" "${names[@]}"
+    local -a show
+    if (( $#_FINSH_FILTERED )); then
+        show=("${_FINSH_FILTERED[@]}")
+    elif [[ -z "$_word" ]]; then
+        show=("${names[@]}")
+    else
+        return 1
+    fi
+
+    if (( $#show == 1 )); then
+        LBUFFER="${_prefix}${(q)show[1]}"
+        RBUFFER="$_FINSH_RBUF"
+        zle reset-prompt
+        return 0
+    fi
+
+    _FINSH_TOTAL=$#show
+    (( _FINSH_MAX_CANDS > 0 && $#show > _FINSH_MAX_CANDS )) && show=( "${(@)show[1,$_FINSH_MAX_CANDS]}" )
+    _FINSH_CANDS=( "${(@q)show}" )
+    _FINSH_CANDS_PATH=1
+    _FINSH_PFX="$_prefix"
+    _FINSH_IDX=0
+    _FINSH_SHOW_MODE=1
+    _FINSH_SHOW_POOL=( "${names[@]}" )
+    _FINSH_SHOW_WORD_PFX=""
+    _finsh_show_candidates
+    return 0
+}
+
 # ── Subcommand / option candidate collection ──────────────────────────────────
 # Input:  $1=word, $2=prefix (portion before the cursor)
 # Output written to global variables (avoids subshell):
@@ -782,7 +824,22 @@ _finsh_complete() {
         return
     fi
 
-    # Command name / subcommand / option completion: don't trigger on fewer than 1 character
+    # ── Detect position: command-name vs argument ─────────────────────────────
+    local -a _pfx_toks=( ${(Az)prefix} )
+    local _is_arg=1
+    if [[ "$prefix" =~ '^[[:space:]]*$' ]] || \
+       [[ "${_pfx_toks[-1]-}" == "&&" || "${_pfx_toks[-1]-}" == "||" ||
+          "${_pfx_toks[-1]-}" == ";" || "${_pfx_toks[-1]-}" == "|" ]]; then
+        _is_arg=0
+    fi
+
+    # Argument position with empty word: list current directory files
+    # (e.g. "ls <tab>" shows files; "git <tab>" shows files; type a letter for subcommands)
+    if (( _is_arg )) && (( ${#word} < 1 )); then
+        _finsh_try_curdir "" "$prefix" && return
+    fi
+
+    # Command name completion: don't trigger on fewer than 1 character
     (( ${#word} >= 1 )) || return
 
     local -a pool=()
@@ -790,13 +847,7 @@ _finsh_complete() {
     local raw_word="$word"   # save the original word before _finsh_collect_subcmd_pool may modify it
 
     # ── Command name completion ───────────────────────────────────────────────
-    # Two cases: prefix is blank (first word on line), or prefix ends with a
-    # shell operator (&&, ||, ;, |) meaning this word starts a new command
-    # segment (e.g. "proxy_on && deno<Tab>" should complete command names).
-    local -a _pfx_toks=( ${(Az)prefix} )
-    if [[ "$prefix" =~ '^[[:space:]]*$' ]] || \
-       [[ "${_pfx_toks[-1]-}" == "&&" || "${_pfx_toks[-1]-}" == "||" ||
-          "${_pfx_toks[-1]-}" == ";" || "${_pfx_toks[-1]-}" == "|" ]]; then
+    if (( ! _is_arg )); then
         pool=(
             ${(k)commands}
             ${(k)functions[(I)[^_]*]}
@@ -820,6 +871,10 @@ _finsh_complete() {
     pool=( ${(u)pool} )   # deduplicate
 
     if (( $#pool == 0 )); then
+        # Argument position with non-flag word: try current directory files
+        if (( _is_arg )) && [[ "$raw_word" != -* ]]; then
+            _finsh_try_curdir "$raw_word" "$prefix" && return
+        fi
         # Registered completion function but pool is empty: the function ran and
         # produced no results (e.g. just in a directory without a justfile).
         #   → exit silently; do not fall back to zle complete-word to avoid
@@ -837,6 +892,11 @@ _finsh_complete() {
         show=("${_FINSH_FILTERED[@]}")
     elif [[ -z "$word" ]]; then
         show=("${pool[@]}")   # show everything when word is empty (e.g. command list)
+    elif (( _is_arg )) && [[ "$raw_word" != -* ]]; then
+        # Subcommand/option match failed; try current directory files
+        # (e.g. "ls .<tab>" → list dotfiles)
+        _finsh_try_curdir "$raw_word" "$prefix" && return
+        return
     else
         return   # input present but no match — exit silently, let the user keep typing
     fi

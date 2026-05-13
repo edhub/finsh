@@ -812,6 +812,38 @@ _FINSH_FILTERED=()
 _finsh_filter "file*" "${_p_globchars[@]}"
 _assert_not_contains "${_FINSH_FILTERED[@]}" "file?.txt"  "glob chars: file* should NOT glob-match file?.txt"
 _assert_not_contains "${_FINSH_FILTERED[@]}" "file[1].txt"  "glob chars: file* should NOT glob-match file[1].txt"
+# ─────────────────────────────────────────────────────────────────────────────
+# _finsh_filter: dotfile filtering (Bug: "ls .<tab>" produced no results)
+# Verifies that "." as word matches dotfile names — the core logic behind
+# _finsh_try_curdir which lists current-directory files.
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── _finsh_filter: dotfile filtering (ls .<tab>)"
+local -a _p_dotfiles=(".git" ".gitignore" ".env" "README.md" "src" "Makefile")
+_finsh_filter "." "${_p_dotfiles[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" ".git"       "dotfile: . → .git"
+_assert_contains     "${_FINSH_FILTERED[@]}" ".gitignore" "dotfile: . → .gitignore"
+_assert_contains     "${_FINSH_FILTERED[@]}" ".env"       "dotfile: . → .env"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "README.md"  "dotfile: . does not include README.md"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "src"        "dotfile: . does not include src"
+
+_FINSH_FILTERED=()
+_finsh_filter ".git" "${_p_dotfiles[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" ".git"       "dotfile: .git → .git (prefix match)"
+_assert_contains     "${_FINSH_FILTERED[@]}" ".gitignore" "dotfile: .git → .gitignore (prefix match)"
+_assert_not_contains "${_FINSH_FILTERED[@]}" ".env"       "dotfile: .git does not include .env"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# _finsh_filter: empty word returns nothing (pool shown by caller)
+# When word is empty, _finsh_filter returns early with _FINSH_FILTERED empty;
+# the caller (_finsh_try_curdir) then shows the full pool.  This test verifies
+# the filter's contract.
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── _finsh_filter: empty word (ls <tab>)"
+local -a _p_lsfiles=("README.md" ".gitignore" "src" "tests")
+_FINSH_FILTERED=()
+_finsh_filter "" "${_p_lsfiles[@]}"
+_assert_empty "${_FINSH_FILTERED[@]}" "empty word: _FINSH_FILTERED is empty (caller shows full pool)"
+
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────
 print ""
