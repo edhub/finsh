@@ -106,7 +106,7 @@ _finsh_parse_comma_list() {
     for _part in "${(s:,:)_aliases_part[@]}"; do
         _part="${_part##[[:space:]]#}"
         _part="${_part%%[[:space:]]*}"
-        [[ "$_part" =~ '^[a-z][-a-z0-9]*$' ]] && _FINSH_PARSE_SUBCMDS+=("$_part")
+        [[ "$_part" =~ '^[a-zA-Z][-a-zA-Z0-9]*$' ]] && _FINSH_PARSE_SUBCMDS+=("$_part")
     done
 }
 
@@ -210,16 +210,16 @@ _finsh_parse_help() {
 
         subcmds)
             # Comma list (npm/cargo style: "  build, b  Compile...")
-            if [[ "$_line" =~ '^[[:space:]]{1,8}[a-z][-a-z0-9]*,' ]]; then
+            if [[ "$_line" =~ '^[[:space:]]{1,8}[a-zA-Z][-a-zA-Z0-9]*,' ]]; then
                 _finsh_parse_comma_list "$_line"
             # cobra style: first word is the program name; consume the whole line.
             # If the second word is a valid subcommand, extract it; otherwise (e.g.
             # "<placeholder>" format like "pi <command> --help") silently skip.
             elif [[ -n "$_cmdname" && "$_line" =~ '^[[:space:]]{1,8}'"${_cmdname_re}"'[[:space:]]' ]]; then
-                [[ "$_line" =~ '^[[:space:]]{1,8}'"${_cmdname_re}"'[[:space:]]+([a-z][-a-z0-9]*)' ]] && \
+                [[ "$_line" =~ '^[[:space:]]{1,8}'"${_cmdname_re}"'[[:space:]]+([a-zA-Z][-a-zA-Z0-9]*)' ]] && \
                     _FINSH_PARSE_SUBCMDS+=("$match[1]")
             # Plain line: 1-8 space indent + lowercase first word (section already scopes it)
-            elif [[ "$_line" =~ '^[[:space:]]{1,8}([a-z][-a-z0-9]*)' ]]; then
+            elif [[ "$_line" =~ '^[[:space:]]{1,8}([a-zA-Z][-a-zA-Z0-9]*)' ]]; then
                 _FINSH_PARSE_SUBCMDS+=("$match[1]")
             fi
             ;;
@@ -240,16 +240,16 @@ _finsh_parse_help() {
             if [[ "$_line" =~ '^[[:space:]]+((-[a-zA-Z0-9]+,?[[:space:]]+)?)(--([a-zA-Z][a-zA-Z0-9-]*))' ]]; then
                 _FINSH_PARSE_OPTS+=("--$match[4]")
             # Comma list
-            elif [[ "$_line" =~ '^[[:space:]]{2,8}[a-z][-a-z0-9]*,' ]]; then
+            elif [[ "$_line" =~ '^[[:space:]]{2,8}[a-zA-Z][-a-zA-Z0-9]*,' ]]; then
                 _finsh_parse_comma_list "$_line"
             # cobra style: first word is the program name; if second word is a valid
             # subcommand (followed by 2+ spaces) extract it
             elif [[ -n "$_cmdname" && "$_line" =~ '^[[:space:]]{2,8}'"${_cmdname_re}"'[[:space:]]' ]]; then
-                [[ "$_line" =~ '^[[:space:]]{2,8}'"${_cmdname_re}"'[[:space:]]+([a-z][-a-z0-9]*)[^[:space:]]*[[:space:]]{2,}' ]] && \
+                [[ "$_line" =~ '^[[:space:]]{2,8}'"${_cmdname_re}"'[[:space:]]+([a-zA-Z][-a-zA-Z0-9]*)[^[:space:]]*[[:space:]]{2,}' ]] && \
                     _FINSH_PARSE_SUBCMDS+=("$match[1]")
             # Plain line: 2-8 space indent + 2+ space gap after the name.
             # The 2+ space gap filters out "  cmd [ARG]..." USAGE lines (only 1 space after name).
-            elif [[ "$_line" =~ '^[[:space:]]{2,8}([a-z][-a-z0-9]*)[^[:space:]]*[[:space:]]{2,}' ]]; then
+            elif [[ "$_line" =~ '^[[:space:]]{2,8}([a-zA-Z][-a-zA-Z0-9]*)[^[:space:]]*[[:space:]]{2,}' ]]; then
                 _FINSH_PARSE_SUBCMDS+=("$match[1]")
             fi
             ;;
@@ -316,7 +316,7 @@ _finsh_parse_man() {
             # "     target-session is tried as, in order:".
             # Real tmux man page command entries look like:
             # "     attach-session [-dErx] ..."
-            if [[ "$_line" =~ '^[[:space:]]{3,12}([a-z][-a-z0-9]*)( \[|$)' ]]; then
+            if [[ "$_line" =~ '^[[:space:]]{3,12}([a-zA-Z][-a-zA-Z0-9]*)( \[|$)' ]]; then
                 _FINSH_PARSE_SUBCMDS+=("$match[1]")
             fi
             ;;
@@ -398,7 +398,7 @@ _finsh_show_candidates() {
 
     for (( i = 1; i <= $#_FINSH_CANDS; i++ )); do
         local _cand_disp="${(Q)_FINSH_CANDS[$i]}"   # (Q) strips one level of shell quoting; no-op for plain strings
-        item_vis_len=${#_cand_disp}
+        item_vis_len=${(m)#_cand_disp}
         if (( i == _FINSH_IDX )); then
             item="[${_cand_disp}]"
             (( item_vis_len += 2 ))   # two brackets each occupy 1 column

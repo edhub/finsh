@@ -25,7 +25,7 @@ typeset -g  _FINSH_RE_ESCAPED
 source <(awk '
     /^_finsh_re_escape\(\)|^_finsh_parse_comma_list\(\)|^_finsh_parse_help\(\)|^_finsh_filter\(\)|^_finsh_parse_man\(\)/ { in_fn=1; brace=0 }
     in_fn { print; brace += gsub(/\{/,"{")-gsub(/\}/,"}"); if (brace==0 && NR>1) in_fn=0 }
-' "$_SCRIPT_DIR/finsh.zsh")
+' "$_SCRIPT_DIR/finsh.plugin.zsh")
 
 # ── Assertion helpers ─────────────────────────────────────────────────────────
 typeset -gi _PASS=0 _FAIL=0
@@ -504,6 +504,31 @@ _assert_contains     "${_FINSH_PARSE_OPTS[@]}"    "--verbose"  "pi cobra: --verb
 _assert_not_contains "${_FINSH_PARSE_SUBCMDS[@]}" "<command>"  "pi cobra: '<command>' placeholder must not enter pool"
 
 # ─────────────────────────────────────────────────────────────────────────────
+# TEST 11: uppercase subcommands (AWS CLI, Azure CLI style)
+# ─────────────────────────────────────────────────────────────────────────────
+run_test "aws-cli  (uppercase subcommands: S3, EC2)" \
+'aws <command>
+
+Commands:
+  S3       Amazon S3 commands
+  EC2      Amazon EC2 commands
+  Lambda   Lambda functions
+  iam      Identity and Access Management
+  configure  Configure AWS CLI
+
+Options:
+  --help     Show help
+  --profile  Use specific profile'
+
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "S3"        "aws: S3 (uppercase)"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "EC2"       "aws: EC2 (uppercase)"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "Lambda"    "aws: Lambda (mixed case)"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "iam"       "aws: iam (lowercase)"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "configure" "aws: configure"
+_assert_contains     "${_FINSH_PARSE_OPTS[@]}"    "--help"    "aws: --help"
+_assert_contains     "${_FINSH_PARSE_OPTS[@]}"    "--profile" "aws: --profile"
+
+# ─────────────────────────────────────────────────────────────────────────────
 # _finsh_parse_comma_list unit tests
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -756,13 +781,37 @@ _assert_contains     "${_FINSH_FILTERED[@]}" "--release" "glob escape: --rel →
 _assert_not_contains "${_FINSH_FILTERED[@]}" "--debug"   "glob escape: --rel does not include --debug"
 
 print "\n── _finsh_filter: path basename filtering (simulated path completion)"
-local -a _p_path=("finsh.zsh" "README.md" "DESIGN.md" "fzf-complete.sh")
+local -a _p_path=("finsh.plugin.zsh" "README.md" "DESIGN.md" "fzf-complete.sh")
 _finsh_filter "fi" "${_p_path[@]}"
-_assert_contains     "${_FINSH_FILTERED[@]}" "finsh.zsh" "path: fi → finsh.zsh"
+_assert_contains     "${_FINSH_FILTERED[@]}" "finsh.plugin.zsh" "path: fi → finsh.plugin.zsh"
 _assert_not_contains "${_FINSH_FILTERED[@]}" "README.md"            "path: fi does not include README.md"
 _assert_not_contains "${_FINSH_FILTERED[@]}" "fzf-complete.sh"      "path: fi does not include fzf-complete.sh (same first letter f but 'fi' is not a substring)"
 
 # ─────────────────────────────────────────────────────────────────────────────
+# _finsh_filter: glob metacharacters in candidates
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── _finsh_filter: glob metacharacters (star, question, brackets)"
+local -a _p_globchars=("file*.txt" "file?.txt" "file[1].txt" "normal.txt")
+_finsh_filter "file*" "${_p_globchars[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" "file*.txt"  "glob chars: file* → file*.txt (literal star)"
+
+_FINSH_FILTERED=()
+_finsh_filter "file?" "${_p_globchars[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" "file?.txt"  "glob chars: file? → file?.txt (literal question)"
+
+_FINSH_FILTERED=()
+_finsh_filter "file[1]" "${_p_globchars[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" "file[1].txt"  "glob chars: file[1] → file[1].txt (literal brackets)"
+
+_FINSH_FILTERED=()
+_finsh_filter "normal" "${_p_globchars[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" "normal.txt"  "glob chars: normal → normal.txt"
+
+# Verify that file* doesn't match file?.txt (glob pattern should be escaped)
+_FINSH_FILTERED=()
+_finsh_filter "file*" "${_p_globchars[@]}"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "file?.txt"  "glob chars: file* should NOT glob-match file?.txt"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "file[1].txt"  "glob chars: file* should NOT glob-match file[1].txt"
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────
 print ""
@@ -773,4 +822,4 @@ else
     print -P "%F{red}$_FAIL FAILED%f, $_PASS passed  (total $(( _PASS + _FAIL )))"
 fi
 print "────────────────────────────────────────"
-(( _FAIL == 0 ))   # non-zero exit code indicates failures
+(( _FAIL == 0 ))
