@@ -32,6 +32,7 @@
 # On macOS, the Homebrew completion directory (_docker, _gh, etc.) is added to
 # fpath automatically.
 () {
+    emulate -L zsh
     [[ -n "${_comps-}" ]] && return   # compinit already ran, skip
     if [[ "$OSTYPE" == darwin* ]]; then
         local _site="${HOMEBREW_PREFIX:-/opt/homebrew}/share/zsh/site-functions"
@@ -629,6 +630,27 @@ _finsh_collect_subcmd_pool() {
     done
     local _cmd="${_pfx_tokens[$_seg_start]-}"
 
+    # Skip known prefix commands (sudo, env, command, noglob, nocorrect, exec,
+    # nice, strace, etc.) to resolve the actual target command.
+    # e.g. "sudo apt ins<tab>" → complete for "apt", not "sudo".
+    while [[ -n "$_cmd" ]]; do
+        case "$_cmd" in
+            sudo|command|exec|noglob|nocorrect|nice|ionice|strace|ltrace|time|doas|pkexec)
+                (( _seg_start++ ))
+                _cmd="${_pfx_tokens[$_seg_start]-}"
+                ;;
+            env)
+                # env: skip VAR=val pairs after "env" to find the real command
+                (( _seg_start++ ))
+                while [[ "${_pfx_tokens[$_seg_start]-}" == *=* ]]; do
+                    (( _seg_start++ ))
+                done
+                _cmd="${_pfx_tokens[$_seg_start]-}"
+                ;;
+            *) break ;;
+        esac
+    done
+
     # ── j: complete from directory history ───────────────────────────────────
     # Expand every recorded path into all its components so that any level can
     # be matched: history has /Users/edh/dev/shell/finsh → pool includes
@@ -701,7 +723,13 @@ _finsh_collect_subcmd_pool() {
         if [[ -n "${_FINSH_HELP_CACHE[$_cache_key]+x}" ]]; then
             _help_out="${_FINSH_HELP_CACHE[$_cache_key]}"
         else
-            _help_out="$(command "${_help_words[@]}" --help 2>&1)"
+            # Timeout: prevent hanging commands from freezing the shell.
+            # Use perl one-liner as a portable timeout (macOS lacks `timeout` by default).
+            if (( ${+commands[timeout]} )); then
+                _help_out="$(command timeout 3 "${_help_words[@]}" --help 2>&1)"
+            else
+                _help_out="$(command perl -e 'alarm 3; exec @ARGV' "${_help_words[@]}" --help 2>&1)"
+            fi
             _FINSH_HELP_CACHE[$_cache_key]="$_help_out"
         fi
 
@@ -742,7 +770,12 @@ _finsh_collect_subcmd_pool() {
         if [[ -n "${_FINSH_HELP_CACHE[$_man_cache_key]+x}" ]]; then
             _man_out="${_FINSH_HELP_CACHE[$_man_cache_key]}"
         else
-            _man_out="$(man -P cat "$_cmd" 2>/dev/null | col -bx)"
+            # Timeout: prevent slow man lookups from freezing the shell.
+            if (( ${+commands[timeout]} )); then
+                _man_out="$(command timeout 3 man -P cat "$_cmd" 2>/dev/null | col -bx)"
+            else
+                _man_out="$(command perl -e 'alarm 3; exec @ARGV' man -P cat "$_cmd" 2>/dev/null | col -bx)"
+            fi
             _FINSH_HELP_CACHE[$_man_cache_key]="$_man_out"
         fi
         if [[ -n "$_man_out" ]]; then
@@ -819,8 +852,61 @@ _finsh_complete() {
     fi
 
     # ── Path completion ───────────────────────────────────────────────────────
+    # ── Environment variable completion ($VAR, ${VAR) ──────────────────────────
+    if [[ "$word" == \$* ]]; then
+        local _var_prefix_char="\$"
+        local _var_word="${word#\$}"
+        _var_word="${_var_word#\{}"   # strip ${ opening
+        if [[ "$word" == \$\{* ]]; then
+            _var_prefix_char='${'
+        fi
+        local -a _var_pool=( ${(k)parameters} )
+        _finsh_filter "$_var_word" "${_var_pool[@]}"
+        local -a _var_show
+        if (( $#_FINSH_FILTERED )); then
+            _var_show=("${_FINSH_FILTERED[@]}")
+        elif [[ -z "$_var_word" ]]; then
+            _var_show=("${_var_pool[@]}")
+        else
+            return
+        fi
+        if (( $#_var_show == 1 )); then
+            LBUFFER="${prefix}${_var_prefix_char}${_var_show[1]}"
+            RBUFFER="$_FINSH_RBUF"
+            zle reset-prompt
+            return
+        fi
+        _FINSH_TOTAL=$#_var_show
+        (( _FINSH_MAX_CANDS > 0 && $#_var_show > _FINSH_MAX_CANDS )) && _var_show=( "${(@)_var_show[1,$_FINSH_MAX_CANDS]}" )
+        _FINSH_CANDS=( "${_var_show[@]}" )
+        _FINSH_PFX="${prefix}${_var_prefix_char}"
+        _FINSH_IDX=0
+        _FINSH_SHOW_MODE=1
+        _FINSH_SHOW_POOL=( "${_var_pool[@]}" )
+        _FINSH_SHOW_WORD_PFX=""
+        _finsh_show_candidates
+        return
+    fi
+
+    # ── Path completion ─────────────────────────────────────────────────────────────
     if [[ "$word" == */* ]]; then
         _finsh_try_path "$word" "$prefix"
+        return
+    fi
+
+    # ── --flag=<value> completion ──────────────────────────────────────────────
+    # When word is "--config=./src" or "--config=val", split on the first '='
+    # and treat the value part as a path if it contains '/', otherwise
+    # complete current-dir files.
+    if [[ "$word" == --*=* ]]; then
+        local _eq_flag="${word%%=*}="    # e.g. "--config="
+        local _eq_val="${word#*=}"       # e.g. "./src" or "foo"
+        local _eq_prefix="${prefix}${_eq_flag}"
+        if [[ "$_eq_val" == */* ]]; then
+            _finsh_try_path "$_eq_val" "$_eq_prefix"
+        else
+            _finsh_try_curdir "$_eq_val" "$_eq_prefix"
+        fi
         return
     fi
 
@@ -830,6 +916,9 @@ _finsh_complete() {
     if [[ "$prefix" =~ '^[[:space:]]*$' ]] || \
        [[ "${_pfx_toks[-1]-}" == "&&" || "${_pfx_toks[-1]-}" == "||" ||
           "${_pfx_toks[-1]-}" == ";" || "${_pfx_toks[-1]-}" == "|" ]]; then
+        _is_arg=0
+    # Prefix commands: if the last token is sudo/env/command/etc., current word is still a command
+    elif [[ "${_pfx_toks[-1]-}" == (sudo|command|exec|noglob|nocorrect|nice|ionice|strace|ltrace|time|doas|pkexec|env) ]]; then
         _is_arg=0
     fi
 
@@ -992,6 +1081,39 @@ _finsh_autosuggest_accept() {
 }
 zle -N _finsh_autosuggest_accept
 
+# Ctrl+Right / Alt+Right: accept just the next word of the suggestion.
+# Mimics Fish's partial-word acceptance.
+_finsh_autosuggest_accept_word() {
+    emulate -L zsh
+    if [[ -n "$POSTDISPLAY" ]]; then
+        # Extract the next word from the suggestion (leading spaces + non-spaces)
+        local rest="$POSTDISPLAY"
+        local accepted
+        if [[ "$rest" =~ '^[[:space:]]*[^[:space:]]+' ]]; then
+            accepted="$MATCH"
+        else
+            accepted="$rest"  # only whitespace left: accept all
+        fi
+        LBUFFER="${LBUFFER}${accepted}"
+        POSTDISPLAY="${rest:${#accepted}}"
+        if [[ -z "$POSTDISPLAY" ]]; then
+            region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+            _FINSH_SUGGESTION=""
+            _FINSH_SUGGESTION_NEEDLE="$LBUFFER"
+        else
+            _FINSH_SUGGESTION="$POSTDISPLAY"
+            _FINSH_SUGGESTION_NEEDLE="$LBUFFER"
+            # Update region_highlight for the new POSTDISPLAY range
+            region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+            local p=${#BUFFER}
+            region_highlight+=( "${p} $((p + ${#POSTDISPLAY})) fg=8 memo=finsh-sug" )
+        fi
+    else
+        zle forward-word
+    fi
+}
+zle -N _finsh_autosuggest_accept_word
+
 # ── Wrap accept-line: clear suggestion before final render ────────────────────
 # zle-line-finish fires after ZLE has finished the final render, so clearing
 # POSTDISPLAY there is too late. We must clear it the moment accept-line is
@@ -1118,6 +1240,7 @@ add-zle-hook-widget zle-line-pre-redraw _finsh_pre_redraw
 # Prepend the full path of the new directory to _FINSH_DIR_HIST on every `cd`.
 # Deduplicates (most-recently-visited first); capped at 500 entries; persisted to file.
 _finsh_chpwd() {
+    emulate -L zsh
     [[ "$PWD" == "/" ]] && return
     _FINSH_DIR_HIST=( "$PWD" ${_FINSH_DIR_HIST:#$PWD} )
     (( $#_FINSH_DIR_HIST > 500 )) && _FINSH_DIR_HIST=( "${_FINSH_DIR_HIST[1,500]}" )
@@ -1198,3 +1321,5 @@ bindkey '^[[Z' complete-word       # Shift+Tab — keep native completion
 bindkey '^[[C' _finsh_autosuggest_accept   # Right arrow (most terminals)
 bindkey '^[OC' _finsh_autosuggest_accept   # Right arrow (some terminals)
 bindkey '^F'   _finsh_autosuggest_accept   # Ctrl+F (emacs forward-char, semantically equivalent)
+bindkey '^[[1;5C' _finsh_autosuggest_accept_word  # Ctrl+Right (xterm/most terminals)
+bindkey '^[f'     _finsh_autosuggest_accept_word  # Alt+F (emacs forward-word)

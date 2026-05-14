@@ -67,6 +67,30 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 - No early-exit for `CURSOR != ${#BUFFER}`; cursor can be anywhere
 - Every fill site must set **both** `LBUFFER` and `RBUFFER="$_FINSH_RBUF"`
 
+### `--flag=<value>` completion
+
+- Detect `--*=*` pattern before general argument completion
+- Split on first `=`: prefix = `"${prefix}${flag}="`, word = value part after `=`
+- Route to `_finsh_try_path` if value contains `/`, else `_finsh_try_curdir`
+
+### `$VAR` environment variable completion
+
+- Detect `\$*` pattern; strip `$` or `${` to get the variable name prefix
+- Pool from `${(k)parameters}` (all shell parameters including env vars)
+- `_FINSH_PFX` includes the `$` or `${` so the variable name is correctly inserted
+
+### Prefix command skipping (sudo, env, command, etc.)
+
+- Both `_finsh_complete` (position detection) and `_finsh_collect_subcmd_pool` (command resolution) skip known prefix commands: `sudo`, `command`, `exec`, `noglob`, `nocorrect`, `nice`, `ionice`, `strace`, `ltrace`, `time`, `doas`, `pkexec`, `env`
+- `env`: additionally skips `VAR=val` pairs to find the real command
+- After a prefix command, the current word is treated as a command name (not an argument)
+
+### `--help` / man page timeout
+
+- Both `--help` execution and `man -P cat` use a 3-second timeout
+- Uses `timeout` if available (Linux), falls back to `perl -e 'alarm 3; exec @ARGV'` (macOS)
+- Prevents poorly-written commands from freezing the shell
+
 ### `zle -M` message starting with `-`
 
 - `zle -M "msg"` with a message starting with `-` causes `bad option` — always write `zle -M -- "msg"` (Bug 17)
@@ -76,6 +100,7 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 - Wrap `accept-line`, not `zle-line-finish` — the latter fires too late (Bug 14)
 - Set `_FINSH_SUGGESTION_NEEDLE="$LBUFFER"` (not `""`) after clearing, to prevent pre-redraw from re-searching (Bug 14)
 - Use `zle -A accept-line _finsh_orig_accept_line` **before** defining the wrapper, then call `zle _finsh_orig_accept_line` (not `zle .accept-line`); `.accept-line` hard-codes the built-in and skips every other plugin's wrapper, breaking the chain when load order varies
+- Word-level accept (`_finsh_autosuggest_accept_word`): extracts next word (leading spaces + non-spaces) from `POSTDISPLAY`, appends to `LBUFFER`, updates `POSTDISPLAY` with remainder; falls back to `forward-word` when no suggestion is shown
 
 ### `j` directory history completion
 

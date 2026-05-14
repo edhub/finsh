@@ -844,6 +844,59 @@ _FINSH_FILTERED=()
 _finsh_filter "" "${_p_lsfiles[@]}"
 _assert_empty "${_FINSH_FILTERED[@]}" "empty word: _FINSH_FILTERED is empty (caller shows full pool)"
 
+# ─────────────────────────────────────────────────────────────────────────────
+# TEST: _finsh_parse_help for commands invoked via sudo/prefix commands
+# This tests the parser itself (not the prefix-skipping logic which is in ZLE)
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── _finsh_parse_help: apt-style (sudo target)"
+_finsh_parse_help 'Usage: apt [options] command
+
+Most used commands:
+  list           - list packages
+  search         - search in package descriptions
+  show           - show package details
+  install        - install packages
+  remove         - remove packages
+  update         - update list of available packages
+  upgrade        - upgrade the system
+  full-upgrade   - upgrade the system, removing packages if needed
+  autoremove     - remove automatically installed packages
+' "apt"
+_assert_contains "${_FINSH_PARSE_SUBCMDS[@]}" "install" "apt: install found"
+_assert_contains "${_FINSH_PARSE_SUBCMDS[@]}" "update" "apt: update found"
+_assert_contains "${_FINSH_PARSE_SUBCMDS[@]}" "remove" "apt: remove found"
+_assert_contains "${_FINSH_PARSE_SUBCMDS[@]}" "upgrade" "apt: upgrade found"
+_assert_contains "${_FINSH_PARSE_SUBCMDS[@]}" "full-upgrade" "apt: full-upgrade found"
+_assert_contains "${_FINSH_PARSE_SUBCMDS[@]}" "autoremove" "apt: autoremove found"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TEST: _finsh_filter with subsequence matching edge cases
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── _finsh_filter: head-anchored subsequence"
+local -a _ha_pool=("pi-claude" "pi-coding-agent" "pip" "ping" "picotool")
+_finsh_filter "piclaud" "${_ha_pool[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "pi-claude" "head-anchored: piclaud → pi-claude"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "pi-coding-agent" "head-anchored: piclaud does not match pi-coding-agent"
+
+_finsh_filter "picag" "${_ha_pool[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "pi-coding-agent" "head-anchored: picag → pi-coding-agent"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# TEST: _finsh_filter for environment variable completion ($VAR)
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── _finsh_filter: environment variable names"
+local -a _var_pool=("HOME" "HOMEBREW_PREFIX" "HOST" "HISTFILE" "HISTSIZE" "PATH" "PWD")
+_finsh_filter "HO" "${_var_pool[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "HOME" "envvar: HO → HOME"
+_assert_contains "${_FINSH_FILTERED[@]}" "HOMEBREW_PREFIX" "envvar: HO → HOMEBREW_PREFIX"
+_assert_contains "${_FINSH_FILTERED[@]}" "HOST" "envvar: HO → HOST"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "HISTFILE" "envvar: HO does not match HISTFILE"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "PATH" "envvar: HO does not match PATH"
+
+_finsh_filter "HIST" "${_var_pool[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "HISTFILE" "envvar: HIST → HISTFILE"
+_assert_contains "${_FINSH_FILTERED[@]}" "HISTSIZE" "envvar: HIST → HISTSIZE"
+
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────
 print ""

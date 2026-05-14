@@ -115,6 +115,7 @@ The plugin initializes itself automatically: on macOS it adds the Homebrew compl
 | `Tab` (in cycle mode) | Cycle to the next candidate |
 | `Shift+Tab` | Native zsh completion (preserves context-aware behavior) |
 | `→` / `Ctrl+F` | Accept history autosuggestion; falls back to forward-char if none |
+| `Ctrl+→` / `Alt+F` | Accept next word of autosuggestion; falls back to forward-word if none |
 | Any other key | Accept current candidate, list disappears |
 
 ---
@@ -172,9 +173,12 @@ All passes pre-filter by first letter before running. Passes degrade in order; t
 | Scenario | Candidate source |
 |----------|-----------------|
 | First word (command name) | `commands` + visible functions + aliases + builtins |
+| First word after `sudo`/`env`/`command`/etc. | Same as above (prefix commands are skipped) |
 | Word containing `/` (path) | Directory glob for the matching level (includes dotfiles), filtered by basename |
+| `--flag=<value>` | Value part completed as path (if contains `/`) or current-dir files |
+| `$VAR` / `${VAR` | Environment/shell variable names from `${(k)parameters}` |
 | Subcommand/option with registered completion | `zle -C` + `compadd` hook intercepts zsh native completion |
-| Subcommand/option without registered completion | Parses `$cmd [subcmd…] --help` output |
+| Subcommand/option without registered completion | Parses `$cmd [subcmd…] --help` output (3s timeout) |
 | None of the above yield results | Falls back to `zle complete-word` (no registered function); silently exits (registered function exists) |
 
 ---
