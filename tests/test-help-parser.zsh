@@ -1,7 +1,6 @@
 #!/usr/bin/env zsh
 # tests/test-help-parser.zsh
-# Unit tests for _finsh_parse_help help-output parsing logic and
-# _finsh_filter multi-pass matching logic.
+# Unit tests for help parsing, fuzzy filtering, and completion routing.
 #
 # Usage:
 #   zsh tests/test-help-parser.zsh
@@ -12,19 +11,22 @@ emulate -L zsh
 setopt extendedglob
 
 # ── Load functions under test ─────────────────────────────────────────────────
-# Source only the global variable declarations and the
-# _finsh_parse_help / _finsh_filter / _finsh_parse_man functions.
-# awk extracts everything up to (but not including) the _finsh_show_candidates
-# definition, so ZLE/widget code is never loaded — zle is only available in
-# interactive shells and is not present in the test environment.
+# Source only the functions under test. Top-level function braces are at
+# column one, so extraction is unaffected by braces in comments or strings.
 _SCRIPT_DIR="${0:A:h}/.."
-typeset -ga _FINSH_PARSE_SUBCMDS
-typeset -ga _FINSH_PARSE_OPTS
-typeset -ga _FINSH_FILTERED
-typeset -g  _FINSH_RE_ESCAPED
+typeset -ga _FINSH_PARSE_SUBCMDS _FINSH_PARSE_OPTS _FINSH_FILTERED
+typeset -ga _FINSH_CANDS _FINSH_SHOW_POOL _FINSH_SEG_TOKENS _FINSH_POOL_TMP
+typeset -ga _FINSH_JUMP_CMDS=(j) _FINSH_DIR_HIST _FINSH_POOL
+typeset -ga region_highlight
+typeset -gi _FINSH_MAX_CANDS=20 _FINSH_SHOW_MODE=0 _FINSH_IDX=0
+typeset -gi _FINSH_CANDS_PATH=0 _FINSH_TOTAL=0 _FINSH_SEG_START=1
+typeset -gi _FINSH_REG_TMP=0 _FINSH_HIST_EVENT=-1
+typeset -g  _FINSH_RE_ESCAPED _FINSH_PFX _FINSH_RBUF _FINSH_SHOW_WORD_PFX
+typeset -g  _FINSH_SEG_CMD _FINSH_WORD_TMP _FINSH_SUGGESTION _FINSH_SUGGESTION_NEEDLE
+typeset -gA _FINSH_HELP_CACHE _comps
 source <(awk '
-    /^_finsh_re_escape\(\)|^_finsh_parse_comma_list\(\)|^_finsh_parse_help\(\)|^_finsh_filter\(\)|^_finsh_parse_man\(\)/ { in_fn=1; brace=0 }
-    in_fn { print; brace += gsub(/\{/,"{")-gsub(/\}/,"}"); if (brace==0 && NR>1) in_fn=0 }
+    /^(_finsh_re_escape|_finsh_parse_comma_list|_finsh_parse_help|_finsh_filter|_finsh_parse_man|_finsh_try_path|_finsh_try_curdir|_finsh_resolve_segment|_finsh_collect_subcmd_pool|_finsh_complete|_finsh_accept_line)\(\)/ { in_fn=1 }
+    in_fn { print; if (/^}$/) in_fn=0 }
 ' "$_SCRIPT_DIR/finsh.plugin.zsh")
 
 # ── Assertion helpers ─────────────────────────────────────────────────────────
@@ -66,6 +68,19 @@ _assert_empty() {
         (( _FAIL++ ))
         print -P "%F{red}  FAIL%f  $msg"
         print    "        expected empty, got: ${arr[*]}"
+    fi
+}
+
+_assert_equal() {
+    local actual="$1" expected="$2" msg="$3"
+    if [[ "$actual" == "$expected" ]]; then
+        (( _PASS++ ))
+        print -P "%F{green}  PASS%f  $msg  →  '$actual'"
+    else
+        (( _FAIL++ ))
+        print -P "%F{red}  FAIL%f  $msg"
+        print    "        expected: '$expected'"
+        print    "        actual:   '$actual'"
     fi
 }
 
@@ -896,6 +911,76 @@ _assert_not_contains "${_FINSH_FILTERED[@]}" "PATH" "envvar: HO does not match P
 _finsh_filter "HIST" "${_var_pool[@]}"
 _assert_contains "${_FINSH_FILTERED[@]}" "HISTFILE" "envvar: HIST → HISTFILE"
 _assert_contains "${_FINSH_FILTERED[@]}" "HISTSIZE" "envvar: HIST → HISTSIZE"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Command-position routing regressions
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── command-position routing"
+_finsh_resolve_segment "env FOO=bar "
+_assert_equal "$_FINSH_SEG_CMD" "" "env assignment: current word is still a command"
+_assert_equal "$_FINSH_SEG_START" "3" "env assignment: command starts after VAR=value"
+
+_finsh_resolve_segment "env FOO=bar git "
+_assert_equal "$_FINSH_SEG_CMD" "git" "env assignment: resolve the real command"
+
+_finsh_resolve_segment "proxy_on && sudo apt "
+_assert_equal "$_FINSH_SEG_CMD" "apt" "compound segment: resolve command after operator and sudo"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# --flag=<path> must route before generic path handling, and escaped directory
+# names must be unquoted for filesystem lookup.
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── --flag=<path> and escaped directory routing"
+local _tmp_root="${TMPDIR:-/tmp}/finsh-test-$$"
+command rm -rf "$_tmp_root"
+command mkdir -p "$_tmp_root/my dir"
+: > "$_tmp_root/my dir/file-one"
+
+function zle() { return 0 }
+LBUFFER="tool --config=${_tmp_root}/my\\ dir/fone"
+RBUFFER=""
+BUFFER="$LBUFFER"
+CURSOR=${#LBUFFER}
+LASTWIDGET=""
+_FINSH_SHOW_MODE=0
+_FINSH_CANDS=()
+_finsh_complete
+_assert_equal "$LBUFFER" "tool --config=${_tmp_root}/my\\ dir/file-one" \
+    "flag path: fuzzy-complete inside an escaped directory"
+unfunction zle
+
+# ─────────────────────────────────────────────────────────────────────────────
+# --help execution must preserve options together with their values.
+# ─────────────────────────────────────────────────────────────────────────────
+print "\n── --help argv preservation"
+local _fake_cmd="$_tmp_root/fake-help"
+local _arg_log="$_tmp_root/args"
+cat > "$_fake_cmd" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" > "$FINSH_ARG_LOG"
+printf 'Options:\n  --foo  Foo\n'
+EOF
+command chmod +x "$_fake_cmd"
+export FINSH_ARG_LOG="$_arg_log"
+_FINSH_HELP_CACHE=()
+_comps=()
+_finsh_collect_subcmd_pool "fo" "${_fake_cmd} --profile prod "
+local -a _logged_args=( ${(f)"$(<$_arg_log)"} )
+_assert_equal "${(j: :)_logged_args}" "--profile prod --help" \
+    "help argv: keep --profile paired with prod"
+
+# accept-line invalidates the history event cache even when $#history is capped.
+print "\n── history cache invalidation"
+function zle() { return 0 }
+_FINSH_HIST_EVENT=42
+LBUFFER="echo test"
+POSTDISPLAY="suggestion"
+_finsh_accept_line
+_assert_equal "$_FINSH_HIST_EVENT" "-1" "accept-line: invalidate history cache at HISTSIZE"
+unfunction zle
+
+command rm -rf "$_tmp_root"
+unset FINSH_ARG_LOG
 
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────

@@ -190,7 +190,7 @@ All passes pre-filter by first letter before running. Passes degrade in order; t
 | `finsh.plugin.zsh` | Single implementation file |
 | `DESIGN.md` | Architecture, key mechanisms, bug history |
 | `AGENTS.md` | Modification traps and syntax pitfalls (for contributors and AI agents) |
-| `tests/test-help-parser.zsh` | Unit tests for `_finsh_parse_help` and `_finsh_filter` |
+| `tests/test-help-parser.zsh` | Parser/filter tests plus completion-routing regressions |
 
 Run tests: `zsh tests/test-help-parser.zsh`
 

@@ -78,7 +78,13 @@ typeset -ga _FINSH_PARSE_OPTS      # parsed --flag list
 typeset -g _FINSH_SUGGESTION=""         # current suggestion suffix (POSTDISPLAY content)
 typeset -g _FINSH_SUGGESTION_NEEDLE=""  # last searched needle (avoids redundant searches)
 typeset -gi _FINSH_HIST_SIZE=0          # history size at last sort (0 triggers initial sort on first search)
-typeset -ga _FINSH_HIST_NUMS=()         # event numbers in descending order; rebuilt only when history grows
+typeset -gi _FINSH_HIST_EVENT=-1        # HISTCMD at last sort; catches replacement when history is at HISTSIZE
+typeset -ga _FINSH_HIST_NUMS=()         # event numbers in descending order; rebuilt when history changes
+
+# Output variables for shell-segment command resolution.
+typeset -ga _FINSH_SEG_TOKENS=()
+typeset -gi _FINSH_SEG_START=1
+typeset -g  _FINSH_SEG_CMD=""
 
 # Output variables for _finsh_collect_subcmd_pool (avoids subshell).
 typeset -ga _FINSH_POOL_TMP=()   # collected candidate pool
@@ -91,7 +97,9 @@ typeset -g  _FINSH_RE_ESCAPED=""
 # Directory history for `j` completion (full paths, most-recently-visited first).
 typeset -ga _FINSH_DIR_HIST=()
 typeset -g  _FINSH_DIR_HIST_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/finsh/dir_hist"
-[[ -f "$_FINSH_DIR_HIST_FILE" ]] && _FINSH_DIR_HIST=( ${(f)"$(<$_FINSH_DIR_HIST_FILE)"} )
+if [[ -f "$_FINSH_DIR_HIST_FILE" ]]; then
+    _FINSH_DIR_HIST=( ${(f)"$(<$_FINSH_DIR_HIST_FILE)"} )
+fi
 
 # ── Comma-list helper ─────────────────────────────────────────────────────────
 # Parse one comma-separated alias line from --help output and append valid
@@ -511,6 +519,7 @@ _finsh_try_path() {
     (( ${#base} >= 1 )) || { [[ "$_word" == */ ]] && zle complete-word; return 0; }
 
     local xdir="${dir/#\~/$HOME}"   # expand ~ (~ does not expand inside double quotes)
+    xdir="${(Q)xdir}"                # remove shell quoting (e.g. "my\ dir") for filesystem lookup
     local sep="${dir%/}/"           # normalise separator: strip trailing / then add it back,
                                     # avoiding double slashes when dir="/"
     local xbase="${xdir%/}"         # strip trailing / to prevent "//" in path concatenation
@@ -597,6 +606,43 @@ _finsh_try_curdir() {
     return 0
 }
 
+# ── Shell-segment command resolution ─────────────────────────────────────────
+# Resolve the command in the current segment and skip wrapper commands.  Keeping
+# this in one helper ensures command-position detection and subcommand collection
+# agree for prefixes such as "env FOO=bar".
+_finsh_resolve_segment() {
+    emulate -L zsh
+    local _prefix="$1"
+    _FINSH_SEG_TOKENS=( ${(Az)_prefix} )
+    _FINSH_SEG_START=1
+    _FINSH_SEG_CMD=""
+
+    local _ti
+    for (( _ti = 1; _ti <= ${#_FINSH_SEG_TOKENS}; _ti++ )); do
+        case "${_FINSH_SEG_TOKENS[$_ti]}" in
+            '&&'|'||'|';'|'|') _FINSH_SEG_START=$(( _ti + 1 )) ;;
+        esac
+    done
+
+    _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+    while [[ -n "$_FINSH_SEG_CMD" ]]; do
+        case "$_FINSH_SEG_CMD" in
+            sudo|command|exec|noglob|nocorrect|nice|ionice|strace|ltrace|time|doas|pkexec)
+                (( _FINSH_SEG_START++ ))
+                _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                ;;
+            env)
+                (( _FINSH_SEG_START++ ))
+                while [[ "${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}" == *=* ]]; do
+                    (( _FINSH_SEG_START++ ))
+                done
+                _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                ;;
+            *) break ;;
+        esac
+    done
+}
+
 # ── Subcommand / option candidate collection ──────────────────────────────────
 # Input:  $1=word, $2=prefix (portion before the cursor)
 # Output written to global variables (avoids subshell):
@@ -618,38 +664,12 @@ _finsh_collect_subcmd_pool() {
     _FINSH_REG_TMP=0
     _FINSH_WORD_TMP="$_word"
 
-    # Find the command of the current shell segment: take the first word after
-    # the last operator (&&, ||, ;, |) so that compound lines like
-    # "proxy_on && deno " correctly resolve to "deno" rather than "proxy_on".
-    local -a _pfx_tokens=( ${(Az)_prefix} )
-    local _seg_start=1 _ti
-    for (( _ti = 1; _ti <= ${#_pfx_tokens}; _ti++ )); do
-        case "${_pfx_tokens[$_ti]}" in
-            '&&'|'||'|';'|'|') _seg_start=$(( _ti + 1 )) ;;
-        esac
-    done
-    local _cmd="${_pfx_tokens[$_seg_start]-}"
-
-    # Skip known prefix commands (sudo, env, command, noglob, nocorrect, exec,
-    # nice, strace, etc.) to resolve the actual target command.
-    # e.g. "sudo apt ins<tab>" → complete for "apt", not "sudo".
-    while [[ -n "$_cmd" ]]; do
-        case "$_cmd" in
-            sudo|command|exec|noglob|nocorrect|nice|ionice|strace|ltrace|time|doas|pkexec)
-                (( _seg_start++ ))
-                _cmd="${_pfx_tokens[$_seg_start]-}"
-                ;;
-            env)
-                # env: skip VAR=val pairs after "env" to find the real command
-                (( _seg_start++ ))
-                while [[ "${_pfx_tokens[$_seg_start]-}" == *=* ]]; do
-                    (( _seg_start++ ))
-                done
-                _cmd="${_pfx_tokens[$_seg_start]-}"
-                ;;
-            *) break ;;
-        esac
-    done
+    # Find the command of the current shell segment and skip wrappers such as
+    # sudo/env.  The same helper is used by _finsh_complete for position detection.
+    _finsh_resolve_segment "$_prefix"
+    local -a _pfx_tokens=( "${_FINSH_SEG_TOKENS[@]}" )
+    local _seg_start=$_FINSH_SEG_START
+    local _cmd="$_FINSH_SEG_CMD"
 
     # ── j: complete from directory history ───────────────────────────────────
     # Expand every recorded path into all its components so that any level can
@@ -711,11 +731,10 @@ _finsh_collect_subcmd_pool() {
         { [[ "$_word" == -* ]] && (( ${#${(M)_FINSH_POOL_TMP:#-*}} == 0 )) }
     }; then
         _FINSH_POOL_TMP=()   # discard irrelevant candidates (e.g. filenames); use --help results instead
-        local -a _help_words=()
-        local _w
-        for _w in ${_pfx_tokens[$_seg_start,-1]}; do
-            [[ "$_w" == -* ]] || _help_words+=("$_w")
-        done
+        # Preserve the complete argv prefix.  Dropping option tokens while retaining
+        # their values turns "cmd --profile prod" into the unrelated "cmd prod".
+        # (Q) removes the lexical quoting retained by ${(z)} before direct execution.
+        local -a _help_words=( "${(@Q)_pfx_tokens[$_seg_start,-1]}" )
 
         # Cache key = joined command words; same subcommand path is only forked once per session
         local _cache_key="${(j: :)_help_words}"
@@ -851,7 +870,6 @@ _finsh_complete() {
         prefix="${lbuf[1,-${#word}-1]}"   # index-based: avoids glob matching (~ and other metacharacters)
     fi
 
-    # ── Path completion ───────────────────────────────────────────────────────
     # ── Environment variable completion ($VAR, ${VAR) ──────────────────────────
     if [[ "$word" == \$* ]]; then
         local _var_prefix_char="\$"
@@ -888,12 +906,6 @@ _finsh_complete() {
         return
     fi
 
-    # ── Path completion ─────────────────────────────────────────────────────────────
-    if [[ "$word" == */* ]]; then
-        _finsh_try_path "$word" "$prefix"
-        return
-    fi
-
     # ── --flag=<value> completion ──────────────────────────────────────────────
     # When word is "--config=./src" or "--config=val", split on the first '='
     # and treat the value part as a path if it contains '/', otherwise
@@ -910,17 +922,20 @@ _finsh_complete() {
         return
     fi
 
-    # ── Detect position: command-name vs argument ─────────────────────────────
-    local -a _pfx_toks=( ${(Az)prefix} )
-    local _is_arg=1
-    if [[ "$prefix" =~ '^[[:space:]]*$' ]] || \
-       [[ "${_pfx_toks[-1]-}" == "&&" || "${_pfx_toks[-1]-}" == "||" ||
-          "${_pfx_toks[-1]-}" == ";" || "${_pfx_toks[-1]-}" == "|" ]]; then
-        _is_arg=0
-    # Prefix commands: if the last token is sudo/env/command/etc., current word is still a command
-    elif [[ "${_pfx_toks[-1]-}" == (sudo|command|exec|noglob|nocorrect|nice|ionice|strace|ltrace|time|doas|pkexec|env) ]]; then
-        _is_arg=0
+    # ── Path completion ────────────────────────────────────────────────────────
+    # This must follow --flag=<value>; otherwise "--config=./src" is treated as
+    # a path whose directory is literally "--config=.".
+    if [[ "$word" == */* ]]; then
+        _finsh_try_path "$word" "$prefix"
+        return
     fi
+
+    # ── Detect position: command-name vs argument ─────────────────────────────
+    # No resolved command means the current word is still the command name.  This
+    # also handles "env FOO=bar gi<Tab>" and operators ending a shell segment.
+    _finsh_resolve_segment "$prefix"
+    local _is_arg=1
+    [[ -z "$_FINSH_SEG_CMD" ]] && _is_arg=0
 
     # Argument position with empty word: list current directory files
     # (e.g. "ls <tab>" shows files; "git <tab>" shows files; type a letter for subcommands)
@@ -1021,11 +1036,13 @@ _finsh_search_history() {
     _FINSH_SUGGESTION=""
     [[ -z "$needle" ]] && return
 
-    # Rebuild the sorted event-number list only when history has grown (once per accepted
-    # command), not on every pre-redraw keystroke.  Avoids O(n log n) re-sort on every key.
-    if (( $#history != _FINSH_HIST_SIZE )); then
+    # Rebuild only when history changes, not on every pre-redraw keystroke.
+    # The event check is required once history reaches HISTSIZE: a new event then
+    # replaces an old one without changing $#history.
+    if (( $#history != _FINSH_HIST_SIZE || HISTCMD != _FINSH_HIST_EVENT )); then
         _FINSH_HIST_NUMS=( ${(Onk)history} )   # no outer quotes — see AGENTS.md Bug 13
         _FINSH_HIST_SIZE=$#history
+        _FINSH_HIST_EVENT=$HISTCMD
     fi
 
     local num entry
@@ -1144,6 +1161,7 @@ _finsh_accept_line() {
     region_highlight=( ${region_highlight:#*memo=finsh-sug} )
     _FINSH_SUGGESTION=""
     _FINSH_SUGGESTION_NEEDLE="$LBUFFER"   # lock needle to prevent pre-redraw from re-searching history
+    _FINSH_HIST_EVENT=-1                   # force refresh even when history is already at HISTSIZE
     zle _finsh_orig_accept_line
 }
 zle -N accept-line _finsh_accept_line

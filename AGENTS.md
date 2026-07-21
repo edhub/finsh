@@ -37,6 +37,7 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 ### Path completion → [DESIGN.md § Path Completion](DESIGN.md#path-completion)
 
 - `~` does not expand in double quotes — use `${dir/#\~/$HOME}` (Bug 1)
+- Apply `${(Q)xdir}` before globbing so paths previously inserted as `my\ dir` resolve to the real directory (Bug 25)
 - Glob qualifiers must include `D` (`*(.DN)`, `*(/DN)`) to match dotfiles (Bug 3)
 - Root dir (`xbase=""`): glob as `/*(.DN)` etc. to avoid `//` double slashes (Bug 2)
 - Filenames with spaces: `_FINSH_CANDS` stores `${(@q)names}` (shell-quoted for LBUFFER insertion); `_FINSH_SHOW_POOL` stores raw names (for re-filtering); `_FINSH_CANDS_PATH=1` marks path mode; display uses `${(Q)cand}`; pre-redraw refilter re-applies `(q)` when `_FINSH_CANDS_PATH=1` (Bug 22)
@@ -81,7 +82,8 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 
 ### Prefix command skipping (sudo, env, command, etc.)
 
-- Both `_finsh_complete` (position detection) and `_finsh_collect_subcmd_pool` (command resolution) skip known prefix commands: `sudo`, `command`, `exec`, `noglob`, `nocorrect`, `nice`, `ionice`, `strace`, `ltrace`, `time`, `doas`, `pkexec`, `env`
+- `_finsh_complete` and `_finsh_collect_subcmd_pool` must both use `_finsh_resolve_segment`; do not duplicate command-position parsing
+- The resolver skips known prefix commands: `sudo`, `command`, `exec`, `noglob`, `nocorrect`, `nice`, `ionice`, `strace`, `ltrace`, `time`, `doas`, `pkexec`, `env`
 - `env`: additionally skips `VAR=val` pairs to find the real command
 - After a prefix command, the current word is treated as a command name (not an argument)
 
@@ -89,6 +91,8 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 
 - Both `--help` execution and `man -P cat` use a 3-second timeout
 - Uses `timeout` if available (Linux), falls back to `perl -e 'alarm 3; exec @ARGV'` (macOS)
+- Preserve the complete argv prefix when appending `--help`; never drop an option while retaining its value (`cmd --profile prod` must not become `cmd prod`)
+- Apply `${(@Q)words}` before direct execution to remove lexical shell quoting
 - Prevents poorly-written commands from freezing the shell
 
 ### `zle -M` message starting with `-`
@@ -99,6 +103,8 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 
 - Wrap `accept-line`, not `zle-line-finish` — the latter fires too late (Bug 14)
 - Set `_FINSH_SUGGESTION_NEEDLE="$LBUFFER"` (not `""`) after clearing, to prevent pre-redraw from re-searching (Bug 14)
+- History cache invalidation must check `HISTCMD`, not only `$#history`; the count stops changing at `HISTSIZE` (Bug 26)
+- `_finsh_accept_line` sets `_FINSH_HIST_EVENT=-1` so the next search rebuilds the event list
 - Use `zle -A accept-line _finsh_orig_accept_line` **before** defining the wrapper, then call `zle _finsh_orig_accept_line` (not `zle .accept-line`); `.accept-line` hard-codes the built-in and skips every other plugin's wrapper, breaking the chain when load order varies
 - Word-level accept (`_finsh_autosuggest_accept_word`): extracts next word (leading spaces + non-spaces) from `POSTDISPLAY`, appends to `LBUFFER`, updates `POSTDISPLAY` with remainder; falls back to `forward-word` when no suggestion is shown
 

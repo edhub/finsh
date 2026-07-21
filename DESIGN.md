@@ -75,6 +75,7 @@ Glob metacharacters escaped with `${(b)word}` before matching.
 ```
 dir  = word:h          base = word:t  (basename used for filtering)
 xdir = dir with ~ expanded via ${dir/#\~/$HOME}   (~ doesn't expand in double quotes)
+xdir = ${(Q)xdir}                                  (remove shell quoting for filesystem lookup)
 xbase = xdir with trailing / stripped             (avoids //Applications at root)
 glob: "${xbase}"/*(.DN)  *(/DN)  *(@DN)           (D qualifier includes dotfiles)
 filter names by base → 1 match: fill; many: show mode; 0 matches: zle complete-word
@@ -135,6 +136,8 @@ Extraction per state:
 Dynamic content in `=~` patterns is ERE-escaped via `_finsh_re_escape` (writes to `_FINSH_RE_ESCAPED`).
 `${(b)str}` escapes glob metacharacters only — ERE-only chars (`.`, `+`, `(`, `)`, `^`, `|`, `$`, `{`, `}`) are handled by this helper.
 
+The fallback executes the full parsed argv prefix plus `--help`. Lexical quoting is removed with `${(@Q)words}` before execution; option tokens are not discarded, because doing so while retaining their values changes the command path (`cmd --profile prod` → `cmd prod`).
+
 ### Man Page Parsing (`_finsh_parse_man`)
 
 Last resort for BSD/POSIX tools (ssh, cp, find) with no `--help`.
@@ -166,6 +169,7 @@ Tools with options but no subcommands (node, hx): when word doesn't start with `
 
 `zle-line-pre-redraw` → `_finsh_update_suggestion` on every keystroke.
 `_finsh_search_history` iterates `${(Onk)history}` (most-recent first) for first entry starting with `LBUFFER`.
+The sorted event cache is refreshed when either `$#history` or `HISTCMD` changes; checking the event number is necessary once history is capped at `HISTSIZE` and its length stays constant.
 Result shown via `POSTDISPLAY` + `region_highlight` (`fg=8`, `memo=finsh-sug`).
 
 `accept-line` is wrapped (`_finsh_accept_line`): clears suggestion and sets `_FINSH_SUGGESTION_NEEDLE="$LBUFFER"`.
@@ -201,6 +205,11 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | 20 | `wget -hel` → nothing | `_arguments` side-effect filenames in pool mask `--help` path |
 | 21 | `ls ~/Ap` → `ls ~/Ap~/Applications` | `prefix` used `${lbuf%${word}}` which mishandles `~` in glob context; fixed to `${lbuf[1,-${#word}-1]}` (index-based, no glob) |
 | 22 | Path with spaces inserted unquoted | `_finsh_try_path` now stores `${(@q)names}` in `_FINSH_CANDS`; display uses `${(Q)cand}`; `_FINSH_CANDS_PATH` flag triggers re-apply of `(q)` in pre-redraw refilter |
+| 23 | `--config=./src` bypasses flag-value completion | Detect `--*=*` before the general path branch |
+| 24 | `env FOO=bar gi<Tab>` completes files | Share `_finsh_resolve_segment` between position detection and pool collection |
+| 25 | Fuzzy completion fails below `my\ dir/` | Apply `(Q)` to the lookup directory before globbing |
+| 26 | Autosuggestions become stale at `HISTSIZE` | Track `HISTCMD` and invalidate the event cache on `accept-line` |
+| 27 | Help fallback turns `cmd --profile prod` into `cmd prod` | Preserve the complete argv prefix and remove only lexical quoting |
 
 ---
 
@@ -226,9 +235,13 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | `_FINSH_POOL_TMP` | `typeset -ga` | Output of `_finsh_collect_subcmd_pool`: collected candidate pool |
 | `_FINSH_REG_TMP` | `typeset -gi` | Output of `_finsh_collect_subcmd_pool`: 1 if a registered completion fn was found |
 | `_FINSH_WORD_TMP` | `typeset -g` | Output of `_finsh_collect_subcmd_pool`: word, possibly with `"--"` prepended |
+| `_FINSH_SEG_TOKENS` | `typeset -ga` | Lexical tokens for the current shell segment |
+| `_FINSH_SEG_START` | `typeset -gi` | Index of the resolved command after operators and wrappers |
+| `_FINSH_SEG_CMD` | `typeset -g` | Resolved command name, or empty when the current word is the command |
 | `_FINSH_SUGGESTION` | `typeset -g` | Current history suggestion suffix (shown as POSTDISPLAY) |
 | `_FINSH_SUGGESTION_NEEDLE` | `typeset -g` | Last LBUFFER searched; avoids re-sorting history on every pre-redraw keystroke |
-| `_FINSH_HIST_SIZE` | `typeset -gi` | History size at last sort; triggers re-sort only when history grows |
+| `_FINSH_HIST_SIZE` | `typeset -gi` | History size at the last event-number sort |
+| `_FINSH_HIST_EVENT` | `typeset -gi` | `HISTCMD` at the last sort; detects replacement at `HISTSIZE` |
 | `_FINSH_HIST_NUMS` | `typeset -ga` | Event numbers in descending order (most-recent first) |
 | `_FINSH_JUMP_CMDS` | `typeset -ga` | Jump command names (default: `(j)`); set before sourcing to override |
 | `_FINSH_DIR_HIST` | `typeset -ga` | Directory visit history (full paths, most-recently-visited first; cap 500) |
