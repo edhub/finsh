@@ -31,7 +31,7 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 
 - Use `zle -C`, not `zle complete-word` directly — the C layer bypasses the function-level hook
 - `_FINSH_POOL` must be `typeset -ga`; `_finsh_capture` must be defined at file top level
-- Do **not** call `builtin compadd` — triggers "do you wish to see all N possibilities?"
+- Do **not** call `builtin compadd` from the capture path — triggers "do you wish to see all N possibilities?"; the separate `_finsh_apply_suffix` completion uses ordinary `compadd` with exactly one candidate through its dedicated `zle -C` widget
 - Combined flags (e.g. `-qS`): detect arg-taking flag chars with a regex and set `skip_next=1`; otherwise the suffix value (e.g. `=`) enters the candidate pool (Bug 8)
 
 ### Path completion → [DESIGN.md § Path Completion](DESIGN.md#path-completion)
@@ -41,9 +41,13 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 - Glob qualifiers must include `D` (`*(.DN)`, `*(/DN)`) to match dotfiles (Bug 3)
 - Root dir (`xbase=""`): glob as `/*(.DN)` etc. to avoid `//` double slashes (Bug 2)
 - Filenames with spaces: `_FINSH_CANDS` stores `${(@q)names}` (shell-quoted for LBUFFER insertion); `_FINSH_SHOW_POOL` stores raw names (for re-filtering); `_FINSH_CANDS_PATH=1` marks path mode; display uses `${(Q)cand}`; pre-redraw refilter re-applies `(q)` when `_FINSH_CANDS_PATH=1` (Bug 22)
-- Directory `/` markers are display-only: never append them to `_FINSH_CANDS`; `_FINSH_PATH_DIR` supplies the real lookup directory for `-d`
-- Candidate menus remain in `zle -M` and show normal `/` markers; only the selected/unique directory's inline `POSTDISPLAY` slash is gray (`memo=finsh-dir`), so autosuggestion accept widgets must verify `_FINSH_SUGGESTION`
-- Track ownership of the inline slash with `_FINSH_DIR_HINT_ACTIVE`; do not clear an unrelated history `POSTDISPLAY` inside `_finsh_complete` before `zle -M` runs — clear it from pre-redraw or multiline prompts can be overwritten (Bug 28)
+- Directory `/` markers are never stored in `_FINSH_CANDS`; `_FINSH_PATH_DIR` supplies the real lookup directory for `-d`
+- Selected/unique directories get a native auto-removable slash through `_finsh_suffix` → `_finsh_apply_suffix` → `compadd -U -Q -q -S /`; `_FINSH_SUFFIX_WORD` must contain the full lexical word so `~`, spaces, and `--flag=value` survive
+- Auto-removable directory slashes use `zle_highlight`'s `suffix` context; default to the light gray `fg=250` from `_FINSH_DIR_HINT_STYLE` and preserve explicit user `suffix:*` styles and `zle_highlight=(none)`. Remove/replace a suffix style only when `_FINSH_NATIVE_SUFFIX_STYLE_OWNED` reliably proves finsh added that exact style; never infer ownership from values such as `fg=8` or `fg=245`
+- The multiline-scroll trigger is changing `POSTDISPLAY`'s row count around a `zle -M` call, not `zle -M` itself: ordinary cycle Tabs may reprint the list because `POSTDISPLAY` stays empty; unique matches skip `zle -M`; never clear unrelated history `POSTDISPLAY` before `zle -M` runs (Bug 28)
+- `_finsh_show_candidates` must keep every row **strictly** narrower than `$COLUMNS`: clip each individual candidate and the `(+N more)` hint to at most `COLUMNS - 1` terminal cells, wrap combined rows at `>= cols` (not `> cols`), and put the hint on its own row when it won't fit. Width checks and clipping must use `${(m)#...}` so wide characters count by terminal cells. A full-width row wraps in the terminal while `zle -M` still has one newline for it, so ZLE undercounts the height and overwrites a multiline prompt. Join rows with `(F)`, never `(j:\n:)` (literal `\n`). Before drawing the list, clear a lingering autosuggestion `POSTDISPLAY` and `reset-prompt` so a wrapped suggestion tail leaves no stale rows (Bug 30)
+- Do not call `_finsh_show_candidates`/`zle -M` after `_finsh_apply_path_suffix` succeeds in the same outer widget. The nested `_finsh_suffix` completion owns ZLE's status area; redrawing after it corrupts multiline prompts. `_finsh_apply_path_suffix` returns nonzero when no suffix widget ran, so only that path may redraw. Keep path menus unbracketed because directory selections cannot be safely redrawn. Treat `LASTWIDGET=_finsh_suffix` as part of the active completion cycle in both `_finsh_complete` and `_finsh_pre_redraw` (Bug 31)
+- A non-empty path basename with no fuzzy match exits silently; never fall back to the full directory pool (`~/sdf<Tab>` must not dump `$HOME`, Bug 29)
 
 ### Cycle state → [DESIGN.md § Cycle Mode](DESIGN.md#cycle-mode)
 

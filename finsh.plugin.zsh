@@ -52,8 +52,8 @@ typeset -ga _FINSH_POOL
 # filter; Tab again → fill first candidate (cycle mode).
 typeset -ga _FINSH_CANDS   # current candidate list (truncated to _FINSH_MAX_CANDS)
 typeset -gi _FINSH_CANDS_PATH=0  # 1 = candidates are path basenames stored shell-quoted (${(q)})
-typeset -g  _FINSH_PATH_DIR=""  # real directory used to identify directory candidates for display-only / hints
-typeset -gi _FINSH_DIR_HINT_ACTIVE=0  # 1 = POSTDISPLAY currently contains finsh's inline directory slash
+typeset -g  _FINSH_PATH_DIR=""  # real directory used to identify directory candidates for / suffixes
+typeset -g  _FINSH_SUFFIX_WORD=""  # full lexical word staged for native auto-removable / insertion
 typeset -gi _FINSH_IDX=0   # current selection index (1-based; 0 in show mode)
 typeset -g  _FINSH_PFX=""  # content before the candidate word (fixed LBUFFER prefix during show mode)
 : ${_FINSH_MAX_CANDS:=20}; typeset -gi _FINSH_MAX_CANDS  # max candidates; 0 = unlimited; set before sourcing to override
@@ -65,6 +65,31 @@ typeset -gi _FINSH_SHOW_MODE=0      # 1 = show-without-fill mode
 typeset -ga _FINSH_SHOW_POOL=()     # full candidate pool in show mode (for live re-filtering as user types)
 typeset -g  _FINSH_SHOW_WORD_PFX="" # filter prefix (opts-only tools need "--" prepended to the current word)
 typeset -g  _FINSH_RBUF=""          # RBUFFER to restore after filling a candidate (mid-line: strips right word part)
+
+# Native zsh marks an automatically appended directory slash as the `suffix`
+# highlight context until the user confirms it. Use the same light gray for finsh
+# without overriding an explicit user suffix style or `zle_highlight=(none)`.
+: ${_FINSH_DIR_HINT_STYLE:=fg=250}; typeset -g _FINSH_DIR_HINT_STYLE
+# Tracks the suffix style finsh itself added so re-sourcing can update it without
+# mistaking it for an explicit user style.
+typeset -g _FINSH_NATIVE_SUFFIX_STYLE_OWNED="${_FINSH_NATIVE_SUFFIX_STYLE_OWNED-}"
+_finsh_enable_native_suffix_highlight() {
+    typeset -ga zle_highlight
+    local _owned="$_FINSH_NATIVE_SUFFIX_STYLE_OWNED"
+    local _owned_entry="suffix:${_owned}" _desired="suffix:${_FINSH_DIR_HINT_STYLE}"
+
+    # Only remove a style when this process has a reliable marker proving that
+    # finsh added it. An unowned suffix:fg=8/fg=245 may be explicit user config.
+    if [[ -n "$_owned" ]]; then
+        zle_highlight=( ${zle_highlight:#${(b)_owned_entry}} )
+    fi
+
+    _FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
+    (( ${zle_highlight[(I)none]} || ${zle_highlight[(I)suffix:*]} )) && return
+    zle_highlight+=( "$_desired" )
+    _FINSH_NATIVE_SUFFIX_STYLE_OWNED="$_FINSH_DIR_HINT_STYLE"
+}
+_finsh_enable_native_suffix_highlight
 
 # Output array for _finsh_filter (avoids subshell; results written directly to global array).
 typeset -ga _FINSH_FILTERED
@@ -407,34 +432,76 @@ _finsh_path_candidate_is_dir() {
     [[ -d "${_root}/${_name}" ]]
 }
 
-# Show a gray, display-only slash after a uniquely completed directory.  The
-# slash becomes ordinary command-line text only when the user actually types /.
-_finsh_show_path_hint() {
-    # zle -M must run while the previous POSTDISPLAY is still intact. Clearing
-    # it first desynchronises ZLE's row bookkeeping for multiline prompts.
-    zle -M -- ""   # clear any candidate message from the previous round
-    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
-    region_highlight=( ${region_highlight:#*memo=finsh-sug} )
-    POSTDISPLAY=""
-    _FINSH_DIR_HINT_ACTIVE=0
-    if [[ -z "$RBUFFER" ]] && _finsh_path_candidate_is_dir "$1"; then
-        POSTDISPLAY="/"
-        _FINSH_DIR_HINT_ACTIVE=1
-        local _p=${#LBUFFER}
-        region_highlight+=( "${_p} $((_p + 1)) fg=8 memo=finsh-dir" )
+# Dedicated completion function for inserting a native auto-removable directory
+# suffix. `-U` bypasses prefix matching, `-Q` preserves finsh's lexical quoting,
+# and `-qS /` gives the slash normal zsh suffix confirmation semantics.
+_finsh_apply_suffix() {
+    emulate -L zsh
+    compadd -U -Q -q -S / -- "$_FINSH_SUFFIX_WORD"
+}
+
+# Apply the native suffix to a path candidate already placed in LBUFFER. Returns
+# success only when the completion widget was invoked. The widget owns ZLE's
+# status area while applying the suffix, so callers must not issue zle -M again
+# in the same outer widget invocation (Bug 31).
+_finsh_apply_path_suffix() {
+    _finsh_path_candidate_is_dir "$1" || return 1
+    local -a _parts=( ${(z)LBUFFER} )
+    _FINSH_SUFFIX_WORD="${_parts[-1]-}"
+    [[ -n "$_FINSH_SUFFIX_WORD" ]] || return 1
+    zle _finsh_suffix
+}
+
+# Clip display text to a maximum terminal-cell width and append an ellipsis when
+# possible. Written to a global to avoid command-substitution subshells.
+typeset -g _FINSH_DISPLAY_TMP=""
+_finsh_clip_display() {
+    emulate -L zsh
+    local text="$1" ellipsis="…" char=""
+    local -i max_width=$2 text_width=0 ellipsis_width=0
+    local -i budget used=0 i char_width=0
+    _FINSH_DISPLAY_TMP=""
+    text_width=${(m)#text}
+    ellipsis_width=${(m)#ellipsis}
+
+    (( max_width > 0 )) || return 0
+    if (( text_width <= max_width )); then
+        _FINSH_DISPLAY_TMP="$text"
+        return 0
     fi
+
+    if (( ellipsis_width <= max_width )); then
+        budget=$(( max_width - ellipsis_width ))
+    else
+        ellipsis=""
+        budget=$max_width
+    fi
+
+    for (( i = 1; i <= ${#text}; i++ )); do
+        char="${text[$i]}"
+        char_width=${(m)#char}
+        (( used + char_width > budget )) && break
+        _FINSH_DISPLAY_TMP+="$char"
+        (( used += char_width ))
+    done
+    _FINSH_DISPLAY_TMP+="$ellipsis"
 }
 
 # ── Candidate list display ────────────────────────────────────────────────────
 # Shows candidates below the prompt using zle -M. Directory slashes in the list
-# are ordinary display markers; only the selected directory gets a gray inline
-# slash through POSTDISPLAY. Long lines wrap automatically at terminal width.
+# are ordinary display markers. Non-path cycle selections are bracketed as
+# [cand]; path menus remain unbracketed because native suffix completion cannot
+# safely be followed by a zle -M redraw. Long lines wrap at terminal width.
+# Do not call this after invoking _finsh_suffix in the same outer widget: that
+# nested completion owns ZLE's status area until the outer widget returns, and a
+# subsequent zle -M corrupts multiline prompts (Bug 31).
 _finsh_show_candidates() {
     emulate -L zsh
-    local cols=${COLUMNS:-80}
+    local -i cols=${COLUMNS:-80} max_row_width=0
+    (( cols > 1 )) && max_row_width=$(( cols - 1 ))
     local -a out=()
-    local line="" line_vis_len=0 i item item_vis_len _cand_disp _more
-    local is_dir=0 _p=0
+    local line="" item="" _cand_disp="" _more=""
+    local -i line_vis_len=0 i item_vis_len=0 is_dir=0
 
     for (( i = 1; i <= $#_FINSH_CANDS; i++ )); do
         _cand_disp="${(Q)_FINSH_CANDS[$i]}"   # (Q) strips one level of shell quoting; no-op for plain strings
@@ -443,7 +510,10 @@ _finsh_show_candidates() {
         item_vis_len=${(m)#_cand_disp}
         (( is_dir )) && (( item_vis_len++ ))
 
-        if (( i == _FINSH_IDX )); then
+        # Bracket ordinary cycle selections. Keep path menus unbracketed: a
+        # directory may invoke the nested native suffix widget, after which a
+        # zle -M update would corrupt multiline prompts (Bug 31).
+        if (( i == _FINSH_IDX && !_FINSH_CANDS_PATH )); then
             item="[${_cand_disp}"
             (( is_dir )) && item+="/"
             item+="]"
@@ -453,10 +523,24 @@ _finsh_show_candidates() {
             (( is_dir )) && item+="/"
         fi
 
+        # A single item can itself reach or exceed the terminal width. Clip it
+        # before row packing; wrapping logic alone cannot make that row safe.
+        if (( item_vis_len > max_row_width )); then
+            _finsh_clip_display "$item" "$max_row_width"
+            item="$_FINSH_DISPLAY_TMP"
+            item_vis_len=${(m)#item}
+        fi
+        [[ -n "$item" ]] || continue
+
+        # Wrap at `>= cols`, not `> cols`: a row whose width reaches the full
+        # terminal width wraps in the terminal, but the zle -M message still
+        # carries only one newline for it. ZLE then undercounts the message
+        # height and overwrites a multiline prompt (Bug 30). Keeping every row
+        # strictly narrower than the terminal avoids the wrap entirely.
         if [[ -z "$line" ]]; then
             line="$item"
             line_vis_len=$item_vis_len
-        elif (( line_vis_len + item_vis_len + 2 > cols )); then
+        elif (( line_vis_len + item_vis_len + 2 >= cols )); then
             out+=("$line")
             line="$item"
             line_vis_len=$item_vis_len
@@ -467,34 +551,23 @@ _finsh_show_candidates() {
     done
     [[ -n "$line" ]] && out+=("$line")
 
-    # Append a hint if the candidate list was truncated.
+    # Append a truncation hint. Keep it on the last row only if the row stays
+    # strictly narrower than the terminal; otherwise give it its own row (same
+    # full-width wrap hazard as above).
     if (( _FINSH_TOTAL > $#_FINSH_CANDS )); then
         _more="(+$(( _FINSH_TOTAL - $#_FINSH_CANDS )) more)"
-        if (( $#out )); then
-            out[-1]+="  $_more"
-        else
-            out=("$_more")
+        _finsh_clip_display "$_more" "$max_row_width"
+        _more="$_FINSH_DISPLAY_TMP"
+        if [[ -n "$_more" ]]; then
+            if (( $#out )) && (( ${(m)#out[-1]} + ${(m)#_more} + 2 < cols )); then
+                out[-1]+="  $_more"
+            else
+                out+=("$_more")
+            fi
         fi
     fi
 
-    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
-    if (( _FINSH_IDX > 0 )); then
-        # LBUFFER changed because a candidate was selected. Replace any old
-        # autosuggestion with our hint, but leave autosuggestion cache state
-        # untouched so it can be restored after completion mode exits.
-        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
-        POSTDISPLAY=""
-        _FINSH_DIR_HINT_ACTIVE=0
-        if [[ -z "$RBUFFER" ]] \
-            && _finsh_path_candidate_is_dir "${_FINSH_CANDS[$_FINSH_IDX]}"; then
-            POSTDISPLAY="/"
-            _FINSH_DIR_HINT_ACTIVE=1
-            _p=${#LBUFFER}
-            region_highlight+=( "${_p} $((_p + 1)) fg=8 memo=finsh-dir" )
-        fi
-    fi
-
-    zle -M -- "${(j:\n:)out}"
+    zle -M -- "${(F)out}"   # (F) joins with real newlines; (j:\n:) would emit literal \n
 }
 
 # ── compadd capture implementation ───────────────────────────────────────────
@@ -590,21 +663,16 @@ _finsh_try_path() {
     if (( $#names == 0 )); then zle complete-word; return 0; fi
 
     _finsh_filter "$base" "${names[@]}"
-    # When base is empty (word="dir/") show all files in the directory;
-    # when base is non-empty but nothing matched, show everything
-    # (path pools are typically small)
-    local -a show
-    if (( $#_FINSH_FILTERED )); then
-        show=("${_FINSH_FILTERED[@]}")
-    else
-        show=("${names[@]}")
-    fi
+    # The basename has already gone through every fuzzy-match pass. If none
+    # matched, keep the user's input unchanged instead of dumping the directory.
+    (( $#_FINSH_FILTERED )) || return 0
+    local -a show=( "${_FINSH_FILTERED[@]}" )
 
     _FINSH_CANDS_PATH=1              # path candidates are quoted; directories get a display-only / hint
     if (( $#show == 1 )); then
         LBUFFER="${_prefix}${sep}${(q)show[1]}"   # (q): escape spaces and shell metacharacters in filename
         RBUFFER="$_FINSH_RBUF"
-        _finsh_show_path_hint "${(q)show[1]}"
+        _finsh_apply_path_suffix "${(q)show[1]}"
         zle reset-prompt
         return 0
     fi
@@ -648,7 +716,7 @@ _finsh_try_curdir() {
     if (( $#show == 1 )); then
         LBUFFER="${_prefix}${(q)show[1]}"
         RBUFFER="$_FINSH_RBUF"
-        _finsh_show_path_hint "${(q)show[1]}"
+        _finsh_apply_path_suffix "${(q)show[1]}"
         zle reset-prompt
         return 0
     fi
@@ -883,16 +951,31 @@ _finsh_complete() {
         _FINSH_IDX=1
         LBUFFER="${_FINSH_PFX}${_FINSH_CANDS[1]}"
         RBUFFER="$_FINSH_RBUF"
-        _finsh_show_candidates
+        # A nested completion widget clears/owns the status area while applying
+        # a native suffix. Redrawing it with zle -M here corrupts multiline
+        # prompts; only redraw when no suffix widget ran (Bug 31).
+        _finsh_apply_path_suffix "${_FINSH_CANDS[1]}" || _finsh_show_candidates
         return
     fi
 
     # ── Tab in cycle mode: advance to the next candidate ─────────────────────
-    if [[ "$LASTWIDGET" == "_finsh_complete" ]] && (( $#_FINSH_CANDS )) \
-        && [[ "$LBUFFER" == "${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]}" ]]; then
+    # A directory candidate may include an active native `/` suffix. It remains
+    # part of the cycle only while SUFFIX_ACTIVE is set; typing `/` confirms it,
+    # so the next Tab starts completion inside that directory instead.
+    local _cycle_expected="${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]-}" _cycle_matches=0
+    if [[ "$LBUFFER" == "$_cycle_expected" ]]; then
+        _cycle_matches=1
+    elif (( SUFFIX_ACTIVE )) && [[ "$LBUFFER" == "${_cycle_expected}/" ]]; then
+        _cycle_matches=1
+    fi
+    # Invoking the dedicated completion widget makes it LASTWIDGET even though
+    # it was called from this widget. Treat it as part of the same completion
+    # cycle while its native suffix is active.
+    if [[ "$LASTWIDGET" == "_finsh_complete" || "$LASTWIDGET" == "_finsh_suffix" ]] \
+        && (( $#_FINSH_CANDS && _cycle_matches )); then
         _FINSH_IDX=$(( (_FINSH_IDX % $#_FINSH_CANDS) + 1 ))
         LBUFFER="${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]}"
-        _finsh_show_candidates
+        _finsh_apply_path_suffix "${_FINSH_CANDS[$_FINSH_IDX]}" || _finsh_show_candidates
         return
     fi
 
@@ -906,10 +989,16 @@ _finsh_complete() {
     _FINSH_RBUF=""
     _FINSH_CANDS_PATH=0
     _FINSH_PATH_DIR=""
-    if (( _FINSH_DIR_HINT_ACTIVE )); then
+
+    # A history autosuggestion still occupies POSTDISPLAY when Tab is pressed. A
+    # long suggestion can wrap the command-line row; clearing it without a redraw
+    # leaves that wrapped tail on screen. Clear it and reset-prompt before drawing
+    # the candidate list so the display starts from a clean, correctly-counted
+    # layout (Bug 30).
+    if [[ -n "$POSTDISPLAY" ]]; then
         POSTDISPLAY=""
-        region_highlight=( ${region_highlight:#*memo=finsh-dir} )
-        _FINSH_DIR_HINT_ACTIVE=0
+        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+        zle reset-prompt
     fi
 
     local lbuf=$LBUFFER
@@ -1126,10 +1215,8 @@ _finsh_search_history() {
 # When LBUFFER is unchanged, reuse the cache to avoid re-sorting $history on every pre-redraw.
 _finsh_update_suggestion() {
     emulate -L zsh
-    # Clear old completion/autosuggestion highlights owned by this plugin.
-    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
+    # Clear old autosuggestion highlights owned by this plugin.
     region_highlight=( ${region_highlight:#*memo=finsh-sug} )
-    _FINSH_DIR_HINT_ACTIVE=0
 
     if (( $#_FINSH_CANDS )) || (( CURSOR != ${#BUFFER} )); then
         POSTDISPLAY=""
@@ -1153,10 +1240,7 @@ _finsh_update_suggestion() {
 # back to ordinary forward-char.
 _finsh_autosuggest_accept() {
     emulate -L zsh
-    # POSTDISPLAY also carries the gray directory hint; only accept text that
-    # is known to be the current history suggestion.
-    if (( !_FINSH_DIR_HINT_ACTIVE )) \
-        && [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
+    if [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
         LBUFFER="${LBUFFER}${POSTDISPLAY}"
         POSTDISPLAY=""
         region_highlight=( ${region_highlight:#*memo=finsh-sug} )
@@ -1172,8 +1256,7 @@ zle -N _finsh_autosuggest_accept
 # Mimics Fish's partial-word acceptance.
 _finsh_autosuggest_accept_word() {
     emulate -L zsh
-    if (( !_FINSH_DIR_HINT_ACTIVE )) \
-        && [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
+    if [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
         # Extract the next word from the suggestion (leading spaces + non-spaces)
         local rest="$POSTDISPLAY"
         local accepted
@@ -1229,8 +1312,6 @@ zle -N _finsh_autosuggest_accept_word
 _finsh_accept_line() {
     emulate -L zsh
     POSTDISPLAY=""
-    _FINSH_DIR_HINT_ACTIVE=0
-    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
     region_highlight=( ${region_highlight:#*memo=finsh-sug} )
     _FINSH_SUGGESTION=""
     _FINSH_SUGGESTION_NEEDLE="$LBUFFER"   # lock needle to prevent pre-redraw from re-searching history
@@ -1246,7 +1327,7 @@ zle -N accept-line _finsh_accept_line
 _finsh_exit_show_mode() {
     _FINSH_SHOW_MODE=0; _FINSH_SHOW_POOL=(); _FINSH_SHOW_WORD_PFX=""
     _FINSH_CANDS=(); _FINSH_IDX=0; _FINSH_PFX=""; _FINSH_CANDS_PATH=0; _FINSH_PATH_DIR=""
-    POSTDISPLAY=""; _FINSH_DIR_HINT_ACTIVE=0
+    POSTDISPLAY=""
     zle -M -- ""
     _finsh_update_suggestion
 }
@@ -1257,11 +1338,12 @@ _finsh_exit_show_mode() {
 # so we clear the menu and cycle state.
 _finsh_pre_redraw() {
     emulate -L zsh
-    if [[ "$LASTWIDGET" == "_finsh_complete" ]]; then
-        # Clear a history suggestion during completion, but preserve finsh's
-        # own inline directory hint. Doing this in pre-redraw (rather than while
-        # zle -M is printing) keeps multiline prompts from being overwritten.
-        (( _FINSH_DIR_HINT_ACTIVE )) || POSTDISPLAY=""
+    if [[ "$LASTWIDGET" == "_finsh_complete" || "$LASTWIDGET" == "_finsh_suffix" ]]; then
+        # _finsh_suffix is nested inside _finsh_complete but becomes LASTWIDGET.
+        # Preserve cycle state in both cases. Clear a history suggestion in
+        # pre-redraw rather than before zle -M; changing display rows too early
+        # can overwrite multiline prompts.
+        POSTDISPLAY=""
         region_highlight=( ${region_highlight:#*memo=finsh-sug} )
         return
     fi
@@ -1324,7 +1406,6 @@ _finsh_pre_redraw() {
         _FINSH_CANDS_PATH=0
         _FINSH_PATH_DIR=""
         POSTDISPLAY=""
-        _FINSH_DIR_HINT_ACTIVE=0
         zle -M -- ""
     fi
     _finsh_update_suggestion
@@ -1411,6 +1492,7 @@ for _finsh_jcmd in "${_FINSH_JUMP_CMDS[@]}"; do
 done
 unset _finsh_jcmd
 
+zle -C _finsh_suffix complete-word _finsh_apply_suffix
 zle -N _finsh_complete
 bindkey '^I'   _finsh_complete   # Tab
 bindkey '^[[Z' complete-word       # Shift+Tab — keep native completion

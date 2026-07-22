@@ -17,15 +17,16 @@ _SCRIPT_DIR="${0:A:h}/.."
 typeset -ga _FINSH_PARSE_SUBCMDS _FINSH_PARSE_OPTS _FINSH_FILTERED
 typeset -ga _FINSH_CANDS _FINSH_SHOW_POOL _FINSH_SEG_TOKENS _FINSH_POOL_TMP
 typeset -ga _FINSH_JUMP_CMDS=(j) _FINSH_DIR_HIST _FINSH_POOL
-typeset -ga region_highlight
+typeset -ga region_highlight zle_highlight
 typeset -gi _FINSH_MAX_CANDS=20 _FINSH_SHOW_MODE=0 _FINSH_IDX=0
-typeset -gi _FINSH_CANDS_PATH=0 _FINSH_DIR_HINT_ACTIVE=0 _FINSH_TOTAL=0 _FINSH_SEG_START=1
+typeset -gi _FINSH_CANDS_PATH=0 _FINSH_TOTAL=0 _FINSH_SEG_START=1
 typeset -gi _FINSH_REG_TMP=0 _FINSH_HIST_EVENT=-1
-typeset -g  _FINSH_RE_ESCAPED _FINSH_PFX _FINSH_RBUF _FINSH_SHOW_WORD_PFX _FINSH_PATH_DIR
+typeset -g  _FINSH_RE_ESCAPED _FINSH_PFX _FINSH_RBUF _FINSH_SHOW_WORD_PFX _FINSH_PATH_DIR _FINSH_SUFFIX_WORD _FINSH_DISPLAY_TMP
 typeset -g  _FINSH_SEG_CMD _FINSH_WORD_TMP _FINSH_SUGGESTION _FINSH_SUGGESTION_NEEDLE
+typeset -g  _FINSH_DIR_HINT_STYLE=fg=250 _FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
 typeset -gA _FINSH_HELP_CACHE _comps
 source <(awk '
-    /^(_finsh_re_escape|_finsh_parse_comma_list|_finsh_parse_help|_finsh_filter|_finsh_parse_man|_finsh_path_candidate_is_dir|_finsh_show_path_hint|_finsh_show_candidates|_finsh_try_path|_finsh_try_curdir|_finsh_resolve_segment|_finsh_collect_subcmd_pool|_finsh_complete|_finsh_autosuggest_accept|_finsh_autosuggest_accept_word|_finsh_accept_line)\(\)/ { in_fn=1 }
+    /^(_finsh_enable_native_suffix_highlight|_finsh_re_escape|_finsh_parse_comma_list|_finsh_parse_help|_finsh_filter|_finsh_parse_man|_finsh_path_candidate_is_dir|_finsh_apply_suffix|_finsh_apply_path_suffix|_finsh_clip_display|_finsh_show_candidates|_finsh_try_path|_finsh_try_curdir|_finsh_resolve_segment|_finsh_collect_subcmd_pool|_finsh_complete|_finsh_autosuggest_accept|_finsh_autosuggest_accept_word|_finsh_accept_line|_finsh_pre_redraw)\(\)/ { in_fn=1 }
     in_fn { print; if (/^}$/) in_fn=0 }
 ' "$_SCRIPT_DIR/finsh.plugin.zsh")
 
@@ -83,6 +84,46 @@ _assert_equal() {
         print    "        actual:   '$actual'"
     fi
 }
+
+# ── Native completion suffix highlighting ─────────────────────────────────────
+print "\n── native directory suffix highlighting"
+zle_highlight=( 'default:none' )
+_finsh_enable_native_suffix_highlight
+_assert_contains "${zle_highlight[@]}" 'suffix:fg=250' \
+    "native suffix: add light gray style when the user has no suffix style"
+_finsh_enable_native_suffix_highlight
+local -a _suffix_styles=( ${(M)zle_highlight:#suffix:*} )
+_assert_equal "${#_suffix_styles}" "1" "native suffix: initialization is idempotent"
+
+zle_highlight=( 'default:none' 'suffix:bold' )
+_finsh_enable_native_suffix_highlight
+_assert_equal "${(j: :)zle_highlight}" 'default:none suffix:bold' \
+    "native suffix: preserve an explicit user style"
+
+zle_highlight=( 'none' )
+_finsh_enable_native_suffix_highlight
+_assert_equal "${(j: :)zle_highlight}" 'none' \
+    "native suffix: respect disabled ZLE highlighting"
+
+_FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
+zle_highlight=( 'suffix:fg=8' )
+_finsh_enable_native_suffix_highlight
+_assert_equal "${(j: :)zle_highlight}" 'suffix:fg=8' \
+    "native suffix: preserve an unowned explicit fg=8 style"
+
+_FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
+zle_highlight=( 'suffix:fg=245' )
+_finsh_enable_native_suffix_highlight
+_assert_equal "${(j: :)zle_highlight}" 'suffix:fg=245' \
+    "native suffix: preserve an unowned explicit fg=245 style"
+
+_FINSH_NATIVE_SUFFIX_STYLE_OWNED="fg=8"
+zle_highlight=( 'suffix:fg=8' )
+_finsh_enable_native_suffix_highlight
+_assert_equal "${(j: :)zle_highlight}" 'suffix:fg=250' \
+    "native suffix: replace a style only with a reliable ownership marker"
+zle_highlight=()
+_FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
 
 # ── Fixture helper ────────────────────────────────────────────────────────────
 # Each fixture is an abbreviated excerpt of real --help output (format preserved).
@@ -937,15 +978,32 @@ command mkdir -p "$_tmp_root/my dir"
 : > "$_tmp_root/my dir/file-one"
 : > "$_tmp_root/plain-file"
 
-typeset -g _ZLE_CALL="" _ZLE_MESSAGE="" _ZLE_POSTDISPLAY_AT_MESSAGE=""
+typeset -g _ZLE_CALL="" _ZLE_MESSAGE=""
 function zle() {
     _ZLE_CALL="$*"
     if [[ "$1" == "-M" ]]; then
         _ZLE_MESSAGE="${@[-1]}"
-        _ZLE_POSTDISPLAY_AT_MESSAGE="$POSTDISPLAY"
+    elif [[ "$1" == "_finsh_suffix" ]]; then
+        # Simulate the dedicated completion widget's `compadd -qS /` insertion.
+        LBUFFER+="/"
+        BUFFER="${LBUFFER}${RBUFFER}"
     fi
     return 0
 }
+
+print "\n── path no-match behavior"
+LBUFFER="cd ${_tmp_root}/sdf"
+RBUFFER=""
+_FINSH_RBUF=""
+_FINSH_CANDS=()
+_FINSH_CANDS_PATH=0
+_FINSH_SHOW_MODE=0
+_ZLE_CALL=""
+_finsh_try_path "${_tmp_root}/sdf" "cd "
+_assert_equal "$LBUFFER" "cd ${_tmp_root}/sdf" \
+    "path no-match: keep the user's input unchanged"
+_assert_empty "${_FINSH_CANDS[@]}" "path no-match: do not populate candidates"
+_assert_equal "$_ZLE_CALL" "" "path no-match: do not display a fallback menu"
 
 print "\n── directory display hint"
 _FINSH_CANDS_PATH=1
@@ -962,54 +1020,136 @@ _FINSH_SUGGESTION_NEEDLE="tool my"
 region_highlight=()
 _finsh_show_candidates
 _assert_equal "$_ZLE_MESSAGE" 'my dir/  plain-file' \
-    "directory display: show a normal slash in the unselected candidate list"
+    "directory display: show mode lists a normal slash, no bracket"
 _assert_equal "$POSTDISPLAY" "" \
-    "directory display: no inline hint before a candidate is selected"
-local -a _dir_marks=( ${(M)region_highlight:#*memo=finsh-dir} )
-_assert_equal "${#_dir_marks}" "0" "directory display: list slash has no highlight"
+    "directory display: no POSTDISPLAY hint before a candidate is selected"
 
+# Path menus stay unbracketed in cycle mode. Directory suffix insertion uses a
+# nested completion widget, and safely updating zle -M after it is not possible.
 _FINSH_IDX=1
 _finsh_show_candidates
-_assert_equal "$_ZLE_MESSAGE" '[my dir/]  plain-file' \
-    "directory display: selected item keeps its slash in the list"
-_assert_equal "$POSTDISPLAY" "/" \
-    "directory display: selected directory gets an inline gray slash"
+_assert_equal "$_ZLE_MESSAGE" 'my dir/  plain-file' \
+    "cycle display: keep path menu unbracketed for a selected directory"
+_FINSH_IDX=2
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" 'my dir/  plain-file' \
+    "cycle display: keep path menu unbracketed for a selected file"
+
+# _finsh_apply_path_suffix only stages/inserts the native slash; redrawing the
+# list is the caller's job, so this must not touch the zle -M message.
+_FINSH_IDX=1
+LBUFFER="tool my\\ dir"
+RBUFFER=""
+BUFFER="$LBUFFER"
+_ZLE_CALL=""
+_ZLE_MESSAGE="SENTINEL"
+_finsh_apply_path_suffix "${_FINSH_CANDS[1]}"
+_assert_equal "$_ZLE_CALL" "_finsh_suffix" \
+    "directory selection: use the dedicated native suffix widget"
+_assert_equal "$_FINSH_SUFFIX_WORD" 'my\ dir' \
+    "directory selection: preserve lexical quoting for compadd"
+_assert_equal "$LBUFFER" 'tool my\ dir/' \
+    "directory selection: append a real auto-removable slash"
+_assert_equal "$_ZLE_MESSAGE" "SENTINEL" \
+    "directory selection: apply_path_suffix does not redraw the list itself"
 _assert_equal "${_FINSH_CANDS[1]}" 'my\ dir' \
     "directory display: slash is not stored in the candidate"
-_dir_marks=( ${(M)region_highlight:#*memo=finsh-dir} )
-_assert_equal "${#_dir_marks}" "1" "directory display: only the inline slash is highlighted"
-_assert_equal "$_FINSH_SUGGESTION_NEEDLE" "tool my" \
-    "directory display: preserve the autosuggestion cache while showing completion UI"
+
+# Selecting a directory from show mode invokes a nested completion widget. A
+# zle -M redraw after that call corrupts multiline prompts, so the outer widget
+# must leave the status area alone. The real completion widget clears it as it
+# returns; SENTINEL lets this unit test detect an accidental redraw.
+_FINSH_SHOW_MODE=1
+_FINSH_PFX="tool "
+_FINSH_IDX=0
+LBUFFER="tool my"
+RBUFFER=""
+_ZLE_CALL=""
+_ZLE_MESSAGE="SENTINEL"
+_finsh_complete
+_assert_equal "$LBUFFER" 'tool my\ dir/' \
+    "show-mode directory: fill candidate and apply native slash"
+_assert_equal "$_ZLE_MESSAGE" "SENTINEL" \
+    "show-mode directory: do not call zle -M after the suffix widget"
+
+# The nested widget becomes LASTWIDGET. Its active suffix must still remain part
+# of the same cycle, and pre-redraw must preserve that cycle state. Cycling from
+# the directory to a file can safely redraw the unbracketed path candidate list
+# because no nested suffix widget runs for the file.
+_FINSH_SHOW_MODE=0
+_FINSH_SHOW_POOL=()
+_FINSH_PFX="tool "
+_FINSH_IDX=1
+LBUFFER='tool my\ dir/'
+RBUFFER=""
+LASTWIDGET="_finsh_suffix"
+SUFFIX_ACTIVE=1
+_ZLE_MESSAGE=""
+_finsh_pre_redraw
+_assert_equal "${#_FINSH_CANDS}" "2" \
+    "cycle suffix: pre-redraw preserves candidates after nested suffix widget"
+_finsh_complete
+_assert_equal "$_FINSH_IDX" "2" "cycle suffix: active slash still allows cycling"
+# The file candidate gets no trailing slash, which also proves the suffix widget
+# was not invoked (the zle() mock would have appended one).
+_assert_equal "$LBUFFER" "tool plain-file" "cycle suffix: advance from directory to file, no slash"
+_assert_equal "$_ZLE_MESSAGE" 'my dir/  plain-file' \
+    "cycle suffix: non-directory selection safely redraws the path list"
+SUFFIX_ACTIVE=0
 
 LBUFFER="tool my\\ dir"
 RBUFFER=""
 POSTDISPLAY="history-tail"
-_ZLE_POSTDISPLAY_AT_MESSAGE=""
-region_highlight=()
-_finsh_show_path_hint 'my\ dir'
-_assert_equal "$_ZLE_POSTDISPLAY_AT_MESSAGE" "history-tail" \
-    "unique directory: call zle -M before replacing history POSTDISPLAY"
-_assert_equal "$POSTDISPLAY" "/" "unique directory: show a display-only slash"
-_assert_equal "$_FINSH_DIR_HINT_ACTIVE" "1" "unique directory: mark POSTDISPLAY as finsh's own hint"
-_dir_marks=( ${(M)region_highlight:#*memo=finsh-dir} )
-_assert_equal "${#_dir_marks}" "1" "unique directory: slash is highlighted gray"
-
-POSTDISPLAY="/"
-_FINSH_SUGGESTION=""
-_FINSH_CANDS=( 'my\ dir' 'plain-file' )
 _ZLE_CALL=""
-local _before_lbuffer="$LBUFFER"
-_finsh_autosuggest_accept
-_assert_equal "$LBUFFER" "$_before_lbuffer" "directory display: Right arrow does not insert the candidate menu"
-_assert_equal "$_ZLE_CALL" "forward-char" "directory display: Right arrow falls back to forward-char"
+_finsh_apply_path_suffix 'my\ dir'
+_assert_equal "$_ZLE_CALL" "_finsh_suffix" \
+    "unique directory: apply native suffix without calling zle -M"
+_assert_equal "$LBUFFER" 'tool my\ dir/' "unique directory: insert the native slash"
+_assert_equal "$POSTDISPLAY" "history-tail" \
+    "unique directory: leave history POSTDISPLAY untouched until pre-redraw"
 
-POSTDISPLAY="history-tail"
-_ZLE_POSTDISPLAY_AT_MESSAGE=""
-_finsh_show_path_hint 'plain-file'
-_assert_equal "$_ZLE_POSTDISPLAY_AT_MESSAGE" "history-tail" \
-    "unique file: call zle -M before clearing history POSTDISPLAY"
-_assert_equal "$POSTDISPLAY" "" "unique file: leave no directory hint"
-_assert_equal "$_FINSH_DIR_HINT_ACTIVE" "0" "unique file: clear directory hint ownership"
+LBUFFER="tool plain-file"
+_ZLE_CALL=""
+_finsh_apply_path_suffix 'plain-file'
+_assert_equal "$_ZLE_CALL" "" "unique file: do not invoke the suffix widget"
+_assert_equal "$LBUFFER" "tool plain-file" "unique file: leave the candidate unchanged"
+
+# A candidate list that wraps to multiple rows must be joined with real
+# newlines; (j:\n:) would render a literal backslash-n between rows.
+print "\n── multiline candidate list"
+_FINSH_CANDS_PATH=0
+_FINSH_PATH_DIR=""
+_FINSH_CANDS=( 'aaaa' 'bbbb' )
+_FINSH_TOTAL=2
+_FINSH_IDX=0
+COLUMNS=9
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" $'aaaa\nbbbb' \
+    "multiline list: wrapped rows join with real newlines, not literal backslash-n"
+
+_FINSH_CANDS=( 'abcdefgh' )
+_FINSH_TOTAL=1
+COLUMNS=6
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" 'abcd…' \
+    "multiline list: clip a single candidate to COLUMNS - 1 cells"
+_assert_equal "${(m)#_ZLE_MESSAGE}" "5" \
+    "multiline list: clipped candidate stays strictly narrower than COLUMNS"
+
+_FINSH_CANDS=( '界界界' )
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" '界界…' \
+    "multiline list: clip using terminal-cell width for wide characters"
+_assert_equal "${(m)#_ZLE_MESSAGE}" "5" \
+    "multiline list: wide candidate stays strictly narrower than COLUMNS"
+
+_FINSH_CANDS=( 'a' )
+_FINSH_TOTAL=123
+COLUMNS=5
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" $'a\n(+1…' \
+    "multiline list: clip an oversized truncation hint on a narrow terminal"
+COLUMNS=80
 
 # Existing escaped-path routing regression.
 POSTDISPLAY=""

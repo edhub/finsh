@@ -54,7 +54,7 @@ finsh collects raw candidates at the **ZLE layer**, bypassing zsh's prefix trunc
 - **Multi-level fuzzy matching**: prefix → substring → head-anchored subsequence → pure subsequence
 - **History autosuggestion**: shows the matching history suffix in gray; `→` accepts in one keystroke
 - **`j` directory jump**: jump to any visited directory by component name; Tab shows matching history paths
-- **Path completion**: includes dotfiles, multi-level glob, supports `~` expansion; directory names end in `/`, and a selected directory gets an inline gray `/` hint
+- **Path completion**: includes dotfiles, multi-level glob, supports `~` expansion; pending directory `/` suffixes are gray in both finsh and native zsh completion
 - **Subcommand / option completion**: prefers zsh-registered completion functions, falls back to parsing `--help` output
 
 ---
@@ -140,7 +140,7 @@ link  linkage
 
 ### 2nd Tab — Fill and Cycle
 
-Press Tab again to fill in the first candidate and enter cycle mode; keep pressing Tab to cycle:
+Press Tab again to fill in the first candidate and enter cycle mode; keep pressing Tab to cycle. Non-path selections are bracketed in the list so it mirrors what is on the command line. Path lists stay unbracketed because selected directories use zsh's native auto-removable `/` suffix, whose completion widget owns the status area while applying it:
 
 ```
 ❯ brew link
@@ -174,7 +174,7 @@ All passes pre-filter by first letter before running. Passes degrade in order; t
 |----------|-----------------|
 | First word (command name) | `commands` + visible functions + aliases + builtins |
 | First word after `sudo`/`env`/`command`/etc. | Same as above (prefix commands are skipped) |
-| Word containing `/` (path) | Directory glob for the matching level (includes dotfiles), filtered by basename; directory candidates end in `/`, while the selected directory gets a gray inline hint |
+| Word containing `/` (path) | Directory glob for the matching level (includes dotfiles), filtered by basename; selected directories receive a gray, native auto-removable `/` suffix |
 | `--flag=<value>` | Value part completed as path (if contains `/`) or current-dir files |
 | `$VAR` / `${VAR` | Environment/shell variable names from `${(k)parameters}` |
 | Subcommand/option with registered completion | `zle -C` + `compadd` hook intercepts zsh native completion |

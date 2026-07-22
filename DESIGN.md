@@ -78,15 +78,16 @@ xdir = dir with ~ expanded via ${dir/#\~/$HOME}   (~ doesn't expand in double qu
 xdir = ${(Q)xdir}                                  (remove shell quoting for filesystem lookup)
 xbase = xdir with trailing / stripped             (avoids //Applications at root)
 glob: "${xbase}"/*(.DN)  *(/DN)  *(@DN)           (D qualifier includes dotfiles)
-filter names by base → 1 match: fill; many: show mode; 0 matches: zle complete-word
+filter names by base → 1 match: fill; many: show mode; 0 matches: silent exit (keep input unchanged)
 ```
 
-Directory candidates keep their basename unchanged in `_FINSH_CANDS`. `_FINSH_PATH_DIR` records the real lookup directory, and the display layer checks `-d` before appending a normal `/` marker in the `zle -M` candidate list. Once cycling selects a directory, a gray `/` is shown inline immediately after `LBUFFER` through `POSTDISPLAY` + `region_highlight` (`fg=8`, `memo=finsh-dir`); a unique directory match uses the same inline hint. Typing `/` inserts a real, normally colored slash and clears the completion display; pressing Space or Enter accepts the directory without one.
+Directory candidates keep their basename unchanged in `_FINSH_CANDS`. `_FINSH_PATH_DIR` records the real lookup directory, and the display layer checks `-d` before appending a normal `/` marker in the `zle -M` candidate list. Once a directory is selected, `_finsh_apply_path_suffix` stages the full lexical word in `_FINSH_SUFFIX_WORD` and invokes the dedicated `_finsh_suffix` completion widget. Its `compadd -U -Q -q -S /` call inserts a native auto-removable slash: Tab can continue cycling while `SUFFIX_ACTIVE=1`, typing `/` confirms it without duplication, and Space removes it before accepting the argument. Because this nested completion widget owns and clears ZLE's status area, the outer widget must not redraw the `zle -M` list after it returns; doing so corrupts multiline prompts (Bug 31).
+
+Both finsh and ordinary zsh completion therefore use the native `suffix` highlight context for an unconfirmed directory slash. `_finsh_enable_native_suffix_highlight` adds `suffix:fg=250`, but preserves an existing user `suffix:*` style and respects `zle_highlight=(none)`. On re-source it removes a previous style only when `_FINSH_NATIVE_SUFFIX_STYLE_OWNED` proves finsh added that exact entry; style values alone are not ownership evidence.
 
 Special cases:
 - `word` ends with `/` (base=""): fall back to `zle complete-word` (native handles it)
 - Root dir (xbase=""): glob as `/*(.DN)` etc. (no prefix concat → no double slash)
-- Mid-line unique matches do not show the inline slash hint because `POSTDISPLAY` appears after the complete buffer, not before `RBUFFER`
 
 ---
 
@@ -98,6 +99,8 @@ Cycle condition — all three must hold:
 3. `LBUFFER == "${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]}"`
 
 Condition 3 prevents stale state reuse after manual buffer edits (Bug 9).
+
+The `zle -M` candidate list is printed when entering show mode, when live filtering changes it, and when an ordinary non-path cycle selection changes (to move the `[…]` bracket onto the selected item). Path menus remain unbracketed. Repeated `zle -M` is safe while `POSTDISPLAY`'s row count is unchanged. A directory selection is the exception: `_finsh_suffix` is a nested completion widget and owns ZLE's status area until the outer widget returns, so the caller does not redraw when `_finsh_apply_path_suffix` succeeds. The nested widget becomes `LASTWIDGET`; `_finsh_complete` and `_finsh_pre_redraw` both recognize it so cycle state survives. See Bugs 28 and 31.
 
 ---
 
@@ -213,7 +216,11 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | 25 | Fuzzy completion fails below `my\ dir/` | Apply `(Q)` to the lookup directory before globbing |
 | 26 | Autosuggestions become stale at `HISTSIZE` | Track `HISTCMD` and invalidate the event cache on `accept-line` |
 | 27 | Help fallback turns `cmd --profile prod` into `cmd prod` | Preserve the complete argv prefix and remove only lexical quoting |
-| 28 | Tab overwrites a multiline prompt (`edcd ~/d`) | Never mutate history `POSTDISPLAY` before `zle -M`; first-Tab clearing happens in pre-redraw, while a unique-match hint replaces it only after `zle -M` |
+| 28 | Tab overwrites or scrolls a multiline prompt | The scroll comes from changing `POSTDISPLAY`'s row count around a `zle -M` call, not from `zle -M` itself. Keep history `POSTDISPLAY` intact until `zle -M` has run, then clear it in pre-redraw. Ordinary cycle Tabs may reprint while `POSTDISPLAY` stays empty |
+| 29 | `~/sdf<Tab>` dumps every home-directory entry | A non-empty path basename with no fuzzy match exits silently instead of falling back to the full directory pool |
+| 30 | Wide candidate list overwrites a multiline prompt (`cd ~/dev/v<Tab>` with ~20 dirs) | Join rows with `(F)` (real newlines), clip every candidate and `(+N more)` hint to `COLUMNS - 1` terminal cells, wrap combined rows at `>= cols`, and clear a wrapped history autosuggestion with `reset-prompt` before drawing. No emitted row may reach terminal width, or ZLE undercounts auto-wrapped rows |
+| 31 | `cd ~/d<Tab>v<Tab>` becomes `edcd ~/dev/ (+1 more)v/` | `_finsh_suffix` is a nested completion widget that owns ZLE's status area. Keep path menus unbracketed, do not call `zle -M` after it in the same outer widget, and preserve cycle state when it becomes `LASTWIDGET` |
+| 32 | Explicit `suffix:fg=8`/`fg=245` is overwritten | A style value is not ownership evidence. Replace only the exact entry recorded by `_FINSH_NATIVE_SUFFIX_STYLE_OWNED`; otherwise preserve every explicit `suffix:*` style |
 
 ---
 
@@ -225,7 +232,8 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | `_FINSH_CANDS` | `typeset -ga` | Current visible candidate list (truncated to `_FINSH_MAX_CANDS`) |
 | `_FINSH_CANDS_PATH` | `typeset -gi` | 1 when candidates are shell-quoted path basenames |
 | `_FINSH_PATH_DIR` | `typeset -g` | Real lookup directory used to identify directory candidates |
-| `_FINSH_DIR_HINT_ACTIVE` | `typeset -gi` | 1 when POSTDISPLAY is finsh's inline directory slash rather than a history suggestion |
+| `_FINSH_SUFFIX_WORD` | `typeset -g` | Full lexical path word staged for the dedicated native suffix completion widget |
+| `_FINSH_DISPLAY_TMP` | `typeset -g` | Cell-width-clipped output from `_finsh_clip_display` |
 | `_FINSH_IDX` | `typeset -gi` | Current selection index (1-based; 0 = show mode, no selection) |
 | `_FINSH_PFX` | `typeset -g` | Fixed LBUFFER prefix before the candidate word (unchanged during show/cycle) |
 | `_FINSH_MAX_CANDS` | `typeset -gi` | Max candidates shown/cycled; 0 = unlimited (default: 20) |
