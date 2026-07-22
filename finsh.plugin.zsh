@@ -52,6 +52,8 @@ typeset -ga _FINSH_POOL
 # filter; Tab again → fill first candidate (cycle mode).
 typeset -ga _FINSH_CANDS   # current candidate list (truncated to _FINSH_MAX_CANDS)
 typeset -gi _FINSH_CANDS_PATH=0  # 1 = candidates are path basenames stored shell-quoted (${(q)})
+typeset -g  _FINSH_PATH_DIR=""  # real directory used to identify directory candidates for display-only / hints
+typeset -gi _FINSH_DIR_HINT_ACTIVE=0  # 1 = POSTDISPLAY currently contains finsh's inline directory slash
 typeset -gi _FINSH_IDX=0   # current selection index (1-based; 0 in show mode)
 typeset -g  _FINSH_PFX=""  # content before the candidate word (fixed LBUFFER prefix during show mode)
 : ${_FINSH_MAX_CANDS:=20}; typeset -gi _FINSH_MAX_CANDS  # max candidates; 0 = unlimited; set before sourcing to override
@@ -396,23 +398,59 @@ _finsh_filter() {
     _FINSH_FILTERED=( ${(M)pool:#${~seq}} )
 }
 
+# Return success when a path candidate resolves to a directory.  Candidates are
+# basenames; _FINSH_PATH_DIR keeps filesystem lookup separate from display and
+# insertion so the trailing slash remains only a visual hint.
+_finsh_path_candidate_is_dir() {
+    (( _FINSH_CANDS_PATH )) && [[ -n "$_FINSH_PATH_DIR" ]] || return 1
+    local _name="${(Q)1}" _root="${_FINSH_PATH_DIR%/}"
+    [[ -d "${_root}/${_name}" ]]
+}
+
+# Show a gray, display-only slash after a uniquely completed directory.  The
+# slash becomes ordinary command-line text only when the user actually types /.
+_finsh_show_path_hint() {
+    # zle -M must run while the previous POSTDISPLAY is still intact. Clearing
+    # it first desynchronises ZLE's row bookkeeping for multiline prompts.
+    zle -M -- ""   # clear any candidate message from the previous round
+    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
+    region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+    POSTDISPLAY=""
+    _FINSH_DIR_HINT_ACTIVE=0
+    if [[ -z "$RBUFFER" ]] && _finsh_path_candidate_is_dir "$1"; then
+        POSTDISPLAY="/"
+        _FINSH_DIR_HINT_ACTIVE=1
+        local _p=${#LBUFFER}
+        region_highlight+=( "${_p} $((_p + 1)) fg=8 memo=finsh-dir" )
+    fi
+}
+
 # ── Candidate list display ────────────────────────────────────────────────────
-# Shows all candidates below the prompt using zle -M; the current item is
-# marked with [square brackets]. Long lines wrap automatically at terminal width.
+# Shows candidates below the prompt using zle -M. Directory slashes in the list
+# are ordinary display markers; only the selected directory gets a gray inline
+# slash through POSTDISPLAY. Long lines wrap automatically at terminal width.
 _finsh_show_candidates() {
     emulate -L zsh
     local cols=${COLUMNS:-80}
     local -a out=()
-    local line="" line_vis_len=0 i item item_vis_len
+    local line="" line_vis_len=0 i item item_vis_len _cand_disp _more
+    local is_dir=0 _p=0
 
     for (( i = 1; i <= $#_FINSH_CANDS; i++ )); do
-        local _cand_disp="${(Q)_FINSH_CANDS[$i]}"   # (Q) strips one level of shell quoting; no-op for plain strings
+        _cand_disp="${(Q)_FINSH_CANDS[$i]}"   # (Q) strips one level of shell quoting; no-op for plain strings
+        is_dir=0
+        _finsh_path_candidate_is_dir "${_FINSH_CANDS[$i]}" && is_dir=1
         item_vis_len=${(m)#_cand_disp}
+        (( is_dir )) && (( item_vis_len++ ))
+
         if (( i == _FINSH_IDX )); then
-            item="[${_cand_disp}]"
+            item="[${_cand_disp}"
+            (( is_dir )) && item+="/"
+            item+="]"
             (( item_vis_len += 2 ))   # two brackets each occupy 1 column
         else
             item="${_cand_disp}"
+            (( is_dir )) && item+="/"
         fi
 
         if [[ -z "$line" ]]; then
@@ -429,13 +467,30 @@ _finsh_show_candidates() {
     done
     [[ -n "$line" ]] && out+=("$line")
 
-    # Append a hint if the candidate list was truncated
+    # Append a hint if the candidate list was truncated.
     if (( _FINSH_TOTAL > $#_FINSH_CANDS )); then
-        local _more="(+$(( _FINSH_TOTAL - $#_FINSH_CANDS )) more)"
+        _more="(+$(( _FINSH_TOTAL - $#_FINSH_CANDS )) more)"
         if (( $#out )); then
             out[-1]+="  $_more"
         else
             out=("$_more")
+        fi
+    fi
+
+    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
+    if (( _FINSH_IDX > 0 )); then
+        # LBUFFER changed because a candidate was selected. Replace any old
+        # autosuggestion with our hint, but leave autosuggestion cache state
+        # untouched so it can be restored after completion mode exits.
+        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+        POSTDISPLAY=""
+        _FINSH_DIR_HINT_ACTIVE=0
+        if [[ -z "$RBUFFER" ]] \
+            && _finsh_path_candidate_is_dir "${_FINSH_CANDS[$_FINSH_IDX]}"; then
+            POSTDISPLAY="/"
+            _FINSH_DIR_HINT_ACTIVE=1
+            _p=${#LBUFFER}
+            region_highlight+=( "${_p} $((_p + 1)) fg=8 memo=finsh-dir" )
         fi
     fi
 
@@ -523,6 +578,7 @@ _finsh_try_path() {
     local sep="${dir%/}/"           # normalise separator: strip trailing / then add it back,
                                     # avoiding double slashes when dir="/"
     local xbase="${xdir%/}"         # strip trailing / to prevent "//" in path concatenation
+    _FINSH_PATH_DIR="${xbase:-/}"
     local -a names
     if [[ -z "$xbase" ]]; then
         names=( /*(.DN) /*(/DN) /*(@DN) )     # root dir: glob directly, results are /Applications etc.
@@ -544,9 +600,11 @@ _finsh_try_path() {
         show=("${names[@]}")
     fi
 
+    _FINSH_CANDS_PATH=1              # path candidates are quoted; directories get a display-only / hint
     if (( $#show == 1 )); then
         LBUFFER="${_prefix}${sep}${(q)show[1]}"   # (q): escape spaces and shell metacharacters in filename
         RBUFFER="$_FINSH_RBUF"
+        _finsh_show_path_hint "${(q)show[1]}"
         zle reset-prompt
         return 0
     fi
@@ -554,7 +612,6 @@ _finsh_try_path() {
     _FINSH_TOTAL=$#show
     (( _FINSH_MAX_CANDS > 0 && $#show > _FINSH_MAX_CANDS )) && show=( "${(@)show[1,$_FINSH_MAX_CANDS]}" )
     _FINSH_CANDS=( "${(@q)show}" )   # store shell-quoted form; display strips (Q); cycle/fill uses directly
-    _FINSH_CANDS_PATH=1              # signal: candidates are quoted path basenames
     _FINSH_PFX="${_prefix}${sep}"
     _FINSH_IDX=0
     _FINSH_SHOW_MODE=1
@@ -586,9 +643,12 @@ _finsh_try_curdir() {
         return 1
     fi
 
+    _FINSH_CANDS_PATH=1
+    _FINSH_PATH_DIR="$PWD"
     if (( $#show == 1 )); then
         LBUFFER="${_prefix}${(q)show[1]}"
         RBUFFER="$_FINSH_RBUF"
+        _finsh_show_path_hint "${(q)show[1]}"
         zle reset-prompt
         return 0
     fi
@@ -596,7 +656,6 @@ _finsh_try_curdir() {
     _FINSH_TOTAL=$#show
     (( _FINSH_MAX_CANDS > 0 && $#show > _FINSH_MAX_CANDS )) && show=( "${(@)show[1,$_FINSH_MAX_CANDS]}" )
     _FINSH_CANDS=( "${(@q)show}" )
-    _FINSH_CANDS_PATH=1
     _FINSH_PFX="$_prefix"
     _FINSH_IDX=0
     _FINSH_SHOW_MODE=1
@@ -846,6 +905,12 @@ _finsh_complete() {
     _FINSH_PFX=""
     _FINSH_RBUF=""
     _FINSH_CANDS_PATH=0
+    _FINSH_PATH_DIR=""
+    if (( _FINSH_DIR_HINT_ACTIVE )); then
+        POSTDISPLAY=""
+        region_highlight=( ${region_highlight:#*memo=finsh-dir} )
+        _FINSH_DIR_HINT_ACTIVE=0
+    fi
 
     local lbuf=$LBUFFER
 
@@ -1061,8 +1126,10 @@ _finsh_search_history() {
 # When LBUFFER is unchanged, reuse the cache to avoid re-sorting $history on every pre-redraw.
 _finsh_update_suggestion() {
     emulate -L zsh
-    # Clear old highlights (memo=finsh-sug identifies entries owned by this plugin)
+    # Clear old completion/autosuggestion highlights owned by this plugin.
+    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
     region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+    _FINSH_DIR_HINT_ACTIVE=0
 
     if (( $#_FINSH_CANDS )) || (( CURSOR != ${#BUFFER} )); then
         POSTDISPLAY=""
@@ -1086,7 +1153,10 @@ _finsh_update_suggestion() {
 # back to ordinary forward-char.
 _finsh_autosuggest_accept() {
     emulate -L zsh
-    if [[ -n "$POSTDISPLAY" ]]; then
+    # POSTDISPLAY also carries the gray directory hint; only accept text that
+    # is known to be the current history suggestion.
+    if (( !_FINSH_DIR_HINT_ACTIVE )) \
+        && [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
         LBUFFER="${LBUFFER}${POSTDISPLAY}"
         POSTDISPLAY=""
         region_highlight=( ${region_highlight:#*memo=finsh-sug} )
@@ -1102,7 +1172,8 @@ zle -N _finsh_autosuggest_accept
 # Mimics Fish's partial-word acceptance.
 _finsh_autosuggest_accept_word() {
     emulate -L zsh
-    if [[ -n "$POSTDISPLAY" ]]; then
+    if (( !_FINSH_DIR_HINT_ACTIVE )) \
+        && [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
         # Extract the next word from the suggestion (leading spaces + non-spaces)
         local rest="$POSTDISPLAY"
         local accepted
@@ -1158,6 +1229,8 @@ zle -N _finsh_autosuggest_accept_word
 _finsh_accept_line() {
     emulate -L zsh
     POSTDISPLAY=""
+    _FINSH_DIR_HINT_ACTIVE=0
+    region_highlight=( ${region_highlight:#*memo=finsh-dir} )
     region_highlight=( ${region_highlight:#*memo=finsh-sug} )
     _FINSH_SUGGESTION=""
     _FINSH_SUGGESTION_NEEDLE="$LBUFFER"   # lock needle to prevent pre-redraw from re-searching history
@@ -1172,8 +1245,9 @@ zle -N accept-line _finsh_accept_line
 # region, word too short, and no filter match.
 _finsh_exit_show_mode() {
     _FINSH_SHOW_MODE=0; _FINSH_SHOW_POOL=(); _FINSH_SHOW_WORD_PFX=""
-    _FINSH_CANDS=(); _FINSH_IDX=0; _FINSH_PFX=""; _FINSH_CANDS_PATH=0
-    zle -M ""
+    _FINSH_CANDS=(); _FINSH_IDX=0; _FINSH_PFX=""; _FINSH_CANDS_PATH=0; _FINSH_PATH_DIR=""
+    POSTDISPLAY=""; _FINSH_DIR_HINT_ACTIVE=0
+    zle -M -- ""
     _finsh_update_suggestion
 }
 
@@ -1184,9 +1258,10 @@ _finsh_exit_show_mode() {
 _finsh_pre_redraw() {
     emulate -L zsh
     if [[ "$LASTWIDGET" == "_finsh_complete" ]]; then
-        # During the completion cycle (including the first Tab that enters show
-        # mode): clear suggestion but keep the candidate menu
-        POSTDISPLAY=""
+        # Clear a history suggestion during completion, but preserve finsh's
+        # own inline directory hint. Doing this in pre-redraw (rather than while
+        # zle -M is printing) keeps multiline prompts from being overwritten.
+        (( _FINSH_DIR_HINT_ACTIVE )) || POSTDISPLAY=""
         region_highlight=( ${region_highlight:#*memo=finsh-sug} )
         return
     fi
@@ -1247,7 +1322,10 @@ _finsh_pre_redraw() {
         _FINSH_IDX=0
         _FINSH_PFX=""
         _FINSH_CANDS_PATH=0
-        zle -M ""
+        _FINSH_PATH_DIR=""
+        POSTDISPLAY=""
+        _FINSH_DIR_HINT_ACTIVE=0
+        zle -M -- ""
     fi
     _finsh_update_suggestion
 }

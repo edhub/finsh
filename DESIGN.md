@@ -81,9 +81,12 @@ glob: "${xbase}"/*(.DN)  *(/DN)  *(@DN)           (D qualifier includes dotfiles
 filter names by base → 1 match: fill; many: show mode; 0 matches: zle complete-word
 ```
 
+Directory candidates keep their basename unchanged in `_FINSH_CANDS`. `_FINSH_PATH_DIR` records the real lookup directory, and the display layer checks `-d` before appending a normal `/` marker in the `zle -M` candidate list. Once cycling selects a directory, a gray `/` is shown inline immediately after `LBUFFER` through `POSTDISPLAY` + `region_highlight` (`fg=8`, `memo=finsh-dir`); a unique directory match uses the same inline hint. Typing `/` inserts a real, normally colored slash and clears the completion display; pressing Space or Enter accepts the directory without one.
+
 Special cases:
 - `word` ends with `/` (base=""): fall back to `zle complete-word` (native handles it)
 - Root dir (xbase=""): glob as `/*(.DN)` etc. (no prefix concat → no double slash)
+- Mid-line unique matches do not show the inline slash hint because `POSTDISPLAY` appears after the complete buffer, not before `RBUFFER`
 
 ---
 
@@ -210,6 +213,7 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | 25 | Fuzzy completion fails below `my\ dir/` | Apply `(Q)` to the lookup directory before globbing |
 | 26 | Autosuggestions become stale at `HISTSIZE` | Track `HISTCMD` and invalidate the event cache on `accept-line` |
 | 27 | Help fallback turns `cmd --profile prod` into `cmd prod` | Preserve the complete argv prefix and remove only lexical quoting |
+| 28 | Tab overwrites a multiline prompt (`edcd ~/d`) | Never mutate history `POSTDISPLAY` before `zle -M`; first-Tab clearing happens in pre-redraw, while a unique-match hint replaces it only after `zle -M` |
 
 ---
 
@@ -219,6 +223,9 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 |----------|------|---------|
 | `_FINSH_POOL` | `typeset -ga` | Staging area for `compadd` hook captures (cleared before/after `zle -C` run) |
 | `_FINSH_CANDS` | `typeset -ga` | Current visible candidate list (truncated to `_FINSH_MAX_CANDS`) |
+| `_FINSH_CANDS_PATH` | `typeset -gi` | 1 when candidates are shell-quoted path basenames |
+| `_FINSH_PATH_DIR` | `typeset -g` | Real lookup directory used to identify directory candidates |
+| `_FINSH_DIR_HINT_ACTIVE` | `typeset -gi` | 1 when POSTDISPLAY is finsh's inline directory slash rather than a history suggestion |
 | `_FINSH_IDX` | `typeset -gi` | Current selection index (1-based; 0 = show mode, no selection) |
 | `_FINSH_PFX` | `typeset -g` | Fixed LBUFFER prefix before the candidate word (unchanged during show/cycle) |
 | `_FINSH_MAX_CANDS` | `typeset -gi` | Max candidates shown/cycled; 0 = unlimited (default: 20) |

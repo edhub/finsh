@@ -19,13 +19,13 @@ typeset -ga _FINSH_CANDS _FINSH_SHOW_POOL _FINSH_SEG_TOKENS _FINSH_POOL_TMP
 typeset -ga _FINSH_JUMP_CMDS=(j) _FINSH_DIR_HIST _FINSH_POOL
 typeset -ga region_highlight
 typeset -gi _FINSH_MAX_CANDS=20 _FINSH_SHOW_MODE=0 _FINSH_IDX=0
-typeset -gi _FINSH_CANDS_PATH=0 _FINSH_TOTAL=0 _FINSH_SEG_START=1
+typeset -gi _FINSH_CANDS_PATH=0 _FINSH_DIR_HINT_ACTIVE=0 _FINSH_TOTAL=0 _FINSH_SEG_START=1
 typeset -gi _FINSH_REG_TMP=0 _FINSH_HIST_EVENT=-1
-typeset -g  _FINSH_RE_ESCAPED _FINSH_PFX _FINSH_RBUF _FINSH_SHOW_WORD_PFX
+typeset -g  _FINSH_RE_ESCAPED _FINSH_PFX _FINSH_RBUF _FINSH_SHOW_WORD_PFX _FINSH_PATH_DIR
 typeset -g  _FINSH_SEG_CMD _FINSH_WORD_TMP _FINSH_SUGGESTION _FINSH_SUGGESTION_NEEDLE
 typeset -gA _FINSH_HELP_CACHE _comps
 source <(awk '
-    /^(_finsh_re_escape|_finsh_parse_comma_list|_finsh_parse_help|_finsh_filter|_finsh_parse_man|_finsh_try_path|_finsh_try_curdir|_finsh_resolve_segment|_finsh_collect_subcmd_pool|_finsh_complete|_finsh_accept_line)\(\)/ { in_fn=1 }
+    /^(_finsh_re_escape|_finsh_parse_comma_list|_finsh_parse_help|_finsh_filter|_finsh_parse_man|_finsh_path_candidate_is_dir|_finsh_show_path_hint|_finsh_show_candidates|_finsh_try_path|_finsh_try_curdir|_finsh_resolve_segment|_finsh_collect_subcmd_pool|_finsh_complete|_finsh_autosuggest_accept|_finsh_autosuggest_accept_word|_finsh_accept_line)\(\)/ { in_fn=1 }
     in_fn { print; if (/^}$/) in_fn=0 }
 ' "$_SCRIPT_DIR/finsh.plugin.zsh")
 
@@ -935,8 +935,85 @@ local _tmp_root="${TMPDIR:-/tmp}/finsh-test-$$"
 command rm -rf "$_tmp_root"
 command mkdir -p "$_tmp_root/my dir"
 : > "$_tmp_root/my dir/file-one"
+: > "$_tmp_root/plain-file"
 
-function zle() { return 0 }
+typeset -g _ZLE_CALL="" _ZLE_MESSAGE="" _ZLE_POSTDISPLAY_AT_MESSAGE=""
+function zle() {
+    _ZLE_CALL="$*"
+    if [[ "$1" == "-M" ]]; then
+        _ZLE_MESSAGE="${@[-1]}"
+        _ZLE_POSTDISPLAY_AT_MESSAGE="$POSTDISPLAY"
+    fi
+    return 0
+}
+
+print "\n── directory display hint"
+_FINSH_CANDS_PATH=1
+_FINSH_PATH_DIR="$_tmp_root"
+_FINSH_CANDS=( 'my\ dir' 'plain-file' )
+_FINSH_TOTAL=2
+_FINSH_IDX=0
+COLUMNS=80
+LBUFFER="tool my\\ dir"
+RBUFFER=""
+BUFFER="$LBUFFER"
+POSTDISPLAY=""
+_FINSH_SUGGESTION_NEEDLE="tool my"
+region_highlight=()
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" 'my dir/  plain-file' \
+    "directory display: show a normal slash in the unselected candidate list"
+_assert_equal "$POSTDISPLAY" "" \
+    "directory display: no inline hint before a candidate is selected"
+local -a _dir_marks=( ${(M)region_highlight:#*memo=finsh-dir} )
+_assert_equal "${#_dir_marks}" "0" "directory display: list slash has no highlight"
+
+_FINSH_IDX=1
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" '[my dir/]  plain-file' \
+    "directory display: selected item keeps its slash in the list"
+_assert_equal "$POSTDISPLAY" "/" \
+    "directory display: selected directory gets an inline gray slash"
+_assert_equal "${_FINSH_CANDS[1]}" 'my\ dir' \
+    "directory display: slash is not stored in the candidate"
+_dir_marks=( ${(M)region_highlight:#*memo=finsh-dir} )
+_assert_equal "${#_dir_marks}" "1" "directory display: only the inline slash is highlighted"
+_assert_equal "$_FINSH_SUGGESTION_NEEDLE" "tool my" \
+    "directory display: preserve the autosuggestion cache while showing completion UI"
+
+LBUFFER="tool my\\ dir"
+RBUFFER=""
+POSTDISPLAY="history-tail"
+_ZLE_POSTDISPLAY_AT_MESSAGE=""
+region_highlight=()
+_finsh_show_path_hint 'my\ dir'
+_assert_equal "$_ZLE_POSTDISPLAY_AT_MESSAGE" "history-tail" \
+    "unique directory: call zle -M before replacing history POSTDISPLAY"
+_assert_equal "$POSTDISPLAY" "/" "unique directory: show a display-only slash"
+_assert_equal "$_FINSH_DIR_HINT_ACTIVE" "1" "unique directory: mark POSTDISPLAY as finsh's own hint"
+_dir_marks=( ${(M)region_highlight:#*memo=finsh-dir} )
+_assert_equal "${#_dir_marks}" "1" "unique directory: slash is highlighted gray"
+
+POSTDISPLAY="/"
+_FINSH_SUGGESTION=""
+_FINSH_CANDS=( 'my\ dir' 'plain-file' )
+_ZLE_CALL=""
+local _before_lbuffer="$LBUFFER"
+_finsh_autosuggest_accept
+_assert_equal "$LBUFFER" "$_before_lbuffer" "directory display: Right arrow does not insert the candidate menu"
+_assert_equal "$_ZLE_CALL" "forward-char" "directory display: Right arrow falls back to forward-char"
+
+POSTDISPLAY="history-tail"
+_ZLE_POSTDISPLAY_AT_MESSAGE=""
+_finsh_show_path_hint 'plain-file'
+_assert_equal "$_ZLE_POSTDISPLAY_AT_MESSAGE" "history-tail" \
+    "unique file: call zle -M before clearing history POSTDISPLAY"
+_assert_equal "$POSTDISPLAY" "" "unique file: leave no directory hint"
+_assert_equal "$_FINSH_DIR_HINT_ACTIVE" "0" "unique file: clear directory hint ownership"
+
+# Existing escaped-path routing regression.
+POSTDISPLAY=""
+region_highlight=()
 LBUFFER="tool --config=${_tmp_root}/my\\ dir/fone"
 RBUFFER=""
 BUFFER="$LBUFFER"

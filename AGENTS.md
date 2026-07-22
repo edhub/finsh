@@ -41,6 +41,9 @@ Every rule below corresponds to a bug history entry in [DESIGN.md § Bug History
 - Glob qualifiers must include `D` (`*(.DN)`, `*(/DN)`) to match dotfiles (Bug 3)
 - Root dir (`xbase=""`): glob as `/*(.DN)` etc. to avoid `//` double slashes (Bug 2)
 - Filenames with spaces: `_FINSH_CANDS` stores `${(@q)names}` (shell-quoted for LBUFFER insertion); `_FINSH_SHOW_POOL` stores raw names (for re-filtering); `_FINSH_CANDS_PATH=1` marks path mode; display uses `${(Q)cand}`; pre-redraw refilter re-applies `(q)` when `_FINSH_CANDS_PATH=1` (Bug 22)
+- Directory `/` markers are display-only: never append them to `_FINSH_CANDS`; `_FINSH_PATH_DIR` supplies the real lookup directory for `-d`
+- Candidate menus remain in `zle -M` and show normal `/` markers; only the selected/unique directory's inline `POSTDISPLAY` slash is gray (`memo=finsh-dir`), so autosuggestion accept widgets must verify `_FINSH_SUGGESTION`
+- Track ownership of the inline slash with `_FINSH_DIR_HINT_ACTIVE`; do not clear an unrelated history `POSTDISPLAY` inside `_finsh_complete` before `zle -M` runs — clear it from pre-redraw or multiline prompts can be overwritten (Bug 28)
 
 ### Cycle state → [DESIGN.md § Cycle Mode](DESIGN.md#cycle-mode)
 
