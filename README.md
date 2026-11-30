@@ -51,7 +51,7 @@ finsh collects raw candidates at the **ZLE layer**, bypassing zsh's prefix trunc
 
 - **Two-phase completion**: first Tab shows the candidate list (show mode); second Tab fills in and cycles through
 - **Live re-filtering**: in show mode, keep typing to filter candidates in real time without pressing Tab again
-- **Multi-level fuzzy matching**: prefix → substring → head-anchored subsequence → pure subsequence
+- **Multi-level fuzzy matching**: prefix → substring → head-anchored subsequence
 - **History autosuggestion**: shows the matching history suffix in gray; `→` accepts in one keystroke
 - **`j` directory jump**: jump to any visited directory by component name; Tab shows matching history paths
 - **Path completion**: includes dotfiles, multi-level glob, supports `~` expansion; pending directory `/` suffixes are gray in both finsh and native zsh completion
@@ -98,7 +98,7 @@ plugins=(... finsh)
 
 ---
 
-The plugin initializes itself automatically: on macOS it adds the Homebrew completion directory to `fpath` and runs `compinit` if needed.
+Requires **zsh ≥ 5.8** (uses `region_highlight` `memo=` tags). The plugin initializes itself automatically: on macOS it adds the Homebrew completion directory to `fpath` and runs `compinit` if needed.
 
 > **Diagnostics**: if subcommand completion isn't working, run `print $_comps[git]`.
 > An empty result means Homebrew isn't installed or completion files are missing (`brew install zsh-completions`).
@@ -115,7 +115,7 @@ The plugin initializes itself automatically: on macOS it adds the Homebrew compl
 | `Tab` (in cycle mode) | Cycle to the next candidate |
 | `Shift+Tab` | Native zsh completion (preserves context-aware behavior) |
 | `→` / `Ctrl+F` | Accept history autosuggestion; falls back to forward-char if none |
-| `Ctrl+→` / `Alt+F` | Accept next word of autosuggestion; falls back to forward-word if none |
+| `Ctrl+→` / `Option+→` / `Alt+F` | Accept next word of autosuggestion; falls back to forward-word if none |
 | Any other key | Accept current candidate, list disappears |
 
 ---
@@ -162,9 +162,8 @@ All passes pre-filter by first letter before running. Passes degrade in order; t
 |------|------|---------|
 | pre | First-letter pre-filter | `pi…` only runs against candidates starting with `p` |
 | 1 | Exact prefix | `pi` → `pi-claude` |
-| 2a | Substring | `pi-cl` → `pi-claude` |
-| 2b | Head-anchored subsequence | `piclaud` → `pi-claude` |
-| 2c | Pure subsequence | `pclaud` → `pi-claude` |
+| 2a | Substring | `pi` → `papillon` |
+| 2b | Head-anchored subsequence | `piclaud` / `pclaud` → `pi-claude` |
 
 ---
 
@@ -173,12 +172,15 @@ All passes pre-filter by first letter before running. Passes degrade in order; t
 | Scenario | Candidate source |
 |----------|-----------------|
 | First word (command name) | `commands` + visible functions + aliases + builtins |
-| First word after `sudo`/`env`/`command`/etc. | Same as above (prefix commands are skipped) |
+| First word after `sudo`/`env`/`command`/`VAR=val`/etc. | Same as above (prefix commands, flags, and inline assignments are skipped) |
 | Word containing `/` (path) | Directory glob for the matching level (includes dotfiles), filtered by basename; selected directories receive a gray, native auto-removable `/` suffix |
 | `--flag=<value>` | Value part completed as path (if contains `/`) or current-dir files |
-| `$VAR` / `${VAR` | Environment/shell variable names from `${(k)parameters}` |
+| `$VAR` / `${VAR` (without `/`) | Environment/shell variable names from `${(k)parameters}` |
+| `j <Tab>` | Directory history components from `_FINSH_DIR_HIST` |
 | Subcommand/option with registered completion | `zle -C` + `compadd` hook intercepts zsh native completion |
-| Subcommand/option without registered completion | Parses `$cmd [subcmd…] --help` output (3s timeout) |
+| Subcommand/option without registered completion | Safely parses `$cmd [subcmd…] --help` output (3s timeout; destructive POSIX tools skip to `man`) |
+| `--help` yields nothing | Falls back to `man -P cat $cmd` (3s timeout) |
+| Argument position with empty word or unmatched non-flag | Current directory files (including dotfiles) |
 | None of the above yield results | Falls back to `zle complete-word` (no registered function); silently exits (registered function exists) |
 
 ---
@@ -232,7 +234,9 @@ source ~/.zsh/plugins/finsh.plugin.zsh
 Set these variables in `~/.zshrc` **before** sourcing `finsh.plugin.zsh`:
 
 ```zsh
-_FINSH_MAX_CANDS=20       # max candidates to display / cycle through (0 = unlimited)
-_FINSH_JUMP_CMDS=(j)      # jump command names (default: j)
+_FINSH_MAX_CANDS=20          # max candidates to display / cycle through (0 = unlimited)
+_FINSH_JUMP_CMDS=(j)         # jump command names (default: j)
+_FINSH_DIR_HINT_STYLE=fg=250 # native directory `/` suffix highlight style
+_FINSH_SUGGEST_STYLE=fg=8    # history autosuggestion highlight style
 source ~/.zsh/plugins/finsh.plugin.zsh
 ```

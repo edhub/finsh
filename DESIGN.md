@@ -12,40 +12,39 @@ Tab
  ├─ Show mode active (_FINSH_SHOW_MODE=1)
  │   → fill first candidate, enter cycle mode
  │
- ├─ Cycle mode (LASTWIDGET==_finsh_complete
- │              && LBUFFER==_FINSH_PFX+_FINSH_CANDS[_FINSH_IDX])
- │   → advance index (wraps around)
+ ├─ Cycle mode ((LASTWIDGET==_finsh_complete || LASTWIDGET==_finsh_suffix)
+ │              && (LBUFFER==_FINSH_PFX+_FINSH_CANDS[_FINSH_IDX]
+ │                  || (SUFFIX_ACTIVE && LBUFFER==expected+"/")))
+ │   → advance index (wraps around), restore _FINSH_RBUF
  │
- └─ New round: reset state → collect pool → filter → show or fill
+ └─ New round: reset state → clear lingering POSTDISPLAY → compute _FINSH_RBUF → route:
       │
-      ├─ cursor not at end of line → mid-line completion:
-      │   strip leading non-space chars of RBUFFER (right part of current word)
-      │   → save as _FINSH_RBUF; restore when filling a candidate
-      │   (cursor at word boundary: _FINSH_RBUF = full RBUFFER; no stripping needed)
+      ├─ $VAR / ${VAR (no /) → ${(@k)parameters} filter → present
       │
-      ├─ word contains /  → _finsh_try_path (glob + basename filter)
+      ├─ --flag=<value>     → split on first '=', route value to path or curdir
       │
-      ├─ prefix is all-whitespace → command name completion
-      │   pool = commands + public functions + aliases + builtins
+      ├─ word contains /    → _finsh_try_path (glob + basename filter)
       │
-      └─ subcommand / option → _finsh_collect_subcmd_pool
-           │
-           ├─ cmd == "j" && _FINSH_DIR_HIST non-empty
-           │   → pool = _FINSH_DIR_HIST (all path components); return early
-           │
-           ├─ _comps[$cmd] exists → zle -C + compadd hook (_finsh_capture)
-           │   pool empty (_arguments bypasses hook) ↓
-           ├─ $cmd --help → _finsh_parse_help (state machine)
-           │   no results ↓
-           └─ man $cmd → _finsh_parse_man
-                no results:
-                  _registered=1 → silent exit
-                  _registered=0 → zle complete-word
+      ├─ _finsh_resolve_segment (split on &&/||/;/|/|&/&/(, skip VAR=val & wrappers/flags)
+      │   ├─ no resolved command   → command name completion (commands + public fns + aliases + builtins)
+      │   ├─ empty word (non-jump) → _finsh_try_curdir (current directory files)
+      │   └─ subcommand / option   → _finsh_collect_subcmd_pool
+      │        ├─ cmd ∈ _FINSH_JUMP_CMDS → pool = _FINSH_DIR_HIST (all path components); return
+      │        ├─ _comps[$cmd] exists    → zle -C + compadd hook (_finsh_capture / _finsh_compadd_hook)
+      │        │   pool empty (_arguments bypasses hook) or (-* without option candidates) ↓
+      │        ├─ safe external cmd      → _finsh_run_with_timeout 3 <prefix> --help </dev/null → _finsh_parse_help
+      │        │   (destructive POSIX cmds blocked; interpreters truncated to cmd-only)
+      │        │   no results ↓
+      │        └─ man $cmd (3s timeout)  → _finsh_parse_man
+      │             no results:
+      │               non-jump non-flag word → _finsh_try_curdir
+      │               _registered=1 or jump  → silent exit
+      │               _registered=0          → zle complete-word
 
 After collecting pool:
-  • Deduplicate → _finsh_filter (Pass 1 → 2c)
-  • 0 results + word non-empty → silent exit
-  • 1 result → fill directly (LBUFFER = prefix + candidate)
+  • Deduplicate → _finsh_filter (Pass 1 → 2a → 2b)
+  • 0 results + non-jump non-flag arg → _finsh_try_curdir; else silent exit
+  • 1 result → _finsh_present_candidates fills directly (LBUFFER = prefix + candidate, RBUFFER = _FINSH_RBUF)
   • 2+ results → show mode: zle -M displays list; live re-filter on each keystroke
 ```
 
@@ -53,18 +52,17 @@ After collecting pool:
 
 ## Matching Priority
 
-Pre-filter: pool narrowed to candidates whose first letter == `word[1]`.
+Pre-filter: pool narrowed to candidates whose first letter == `word[1]` (literal match via `${first}*`, no `(b)`).
 Then in order; first hit wins:
 
 | Pass | Strategy | Example |
 |------|----------|---------|
 | 1 | Exact prefix | `pi` → `pi-claude` |
-| 2a | Substring | `pi-cl` → `pi-claude` |
-| 2b | Head-anchored subsequence | `piclaud` → `pi-claude` |
-| 2c | Pure subsequence | `pclaud` → `pi-claude` |
+| 2a | Substring (same first letter) | `pi` → `papillon` |
+| 2b | Head-anchored subsequence | `piclaud` / `pclaud` → `pi-claude` |
 
 Results written to `_FINSH_FILTERED` (global, avoids subshell).
-Glob metacharacters escaped with `${(b)word}` before matching.
+Glob metacharacters escaped with `${(b)word}` (paired with `${~...}`) inside Pass 1–2b.
 
 ---
 
@@ -74,10 +72,10 @@ Glob metacharacters escaped with `${(b)word}` before matching.
 
 ```
 dir  = word:h          base = word:t  (basename used for filtering)
-xdir = dir with ~ expanded via ${dir/#\~/$HOME}   (~ doesn't expand in double quotes)
+xdir = dir with leading ~ / ~/ expanded via _finsh_expand_tilde (preserves ~otheruser)
 xdir = ${(Q)xdir}                                  (remove shell quoting for filesystem lookup)
 xbase = xdir with trailing / stripped             (avoids //Applications at root)
-glob: "${xbase}"/*(.DN)  *(/DN)  *(@DN)           (D qualifier includes dotfiles)
+glob: "${xbase}"/*(DN)                            (D qualifier includes dotfiles in one pass)
 filter names by base → 1 match: fill; many: show mode; 0 matches: silent exit (keep input unchanged)
 ```
 
@@ -87,16 +85,16 @@ Both finsh and ordinary zsh completion therefore use the native `suffix` highlig
 
 Special cases:
 - `word` ends with `/` (base=""): fall back to `zle complete-word` (native handles it)
-- Root dir (xbase=""): glob as `/*(.DN)` etc. (no prefix concat → no double slash)
+- Root dir (xbase=""): glob as `/*(DN)` (no prefix concat → no double slash)
 
 ---
 
 ## Cycle Mode
 
 Cycle condition — all three must hold:
-1. `LASTWIDGET == "_finsh_complete"`
+1. `LASTWIDGET == "_finsh_complete" || LASTWIDGET == "_finsh_suffix"`
 2. `$#_FINSH_CANDS > 0`
-3. `LBUFFER == "${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]}"`
+3. `LBUFFER == "${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]}"` (or `(( SUFFIX_ACTIVE )) && LBUFFER == expected + "/"`)
 
 Condition 3 prevents stale state reuse after manual buffer edits (Bug 9).
 
@@ -119,7 +117,8 @@ zle -C _finsh_cap complete-word _finsh_capture
 }
 ```
 
-`_finsh_capture` shadows `compadd` to collect candidates into `_FINSH_POOL`.
+`_finsh_capture` shadows `compadd` via `_finsh_compadd_hook` to collect candidates into `_FINSH_POOL`.
+`_finsh_compadd_hook` handles `-O`/`-D`/`-A` (skip), `-a`/`-k` as boolean array/hash-key switches (across `--` and multiple targets via `${(@P)...}` and `${(@kP)...}`), and inline vs separate option arguments (e.g. `-S/`, `-qS=`).
 **Do not call `builtin compadd`**: writes to zsh's completion buffer → "do you wish to see all N?"
 **Always return 0**: prevents completion functions from taking fallback branches and missing candidates.
 
@@ -135,23 +134,26 @@ Section header (line ≤40 chars, starts with a letter) switches state:
 The 40-char limit filters long description sentences (e.g. git's "These are common Git commands...") from being mistaken for headers.
 
 Extraction per state:
-- `subcmds`: 1–8 space indent + lowercase name; comma-separated aliases split; cobra `prog subcmd` format supported
-- `opts`: `--flag` lines with or without `-x,` short prefix; `-[a-zA-Z0-9]+` matches multi-char short options (`-nv`, `-4`)
+- `subcmds`: 1–8 space indent + lowercase name, or uppercase subcommand (AWS `S3`/`EC2`) followed by 2+ spaces or end-of-line; comma-separated aliases split; cobra `prog subcmd` format supported
+- `opts`: `--flag` lines with or without `-x,` short prefix (`_FINSH_OPT_RE`); `-[a-zA-Z0-9]+` matches multi-char short options (`-nv`, `-4`)
 - `flat`: both subcommands (2–8 space indent + 2+ space gap after name) and `--flag` lines simultaneously
 
 Dynamic content in `=~` patterns is ERE-escaped via `_finsh_re_escape` (writes to `_FINSH_RE_ESCAPED`).
 `${(b)str}` escapes glob metacharacters only — ERE-only chars (`.`, `+`, `(`, `)`, `^`, `|`, `$`, `{`, `}`) are handled by this helper.
 
-The fallback executes the full parsed argv prefix plus `--help`. Lexical quoting is removed with `${(@Q)words}` before execution; option tokens are not discarded, because doing so while retaining their values changes the command path (`cmd --profile prod` → `cmd prod`).
+Safety gating (`_finsh_help_safe_cmd` + `_finsh_run_with_timeout 3`):
+- Destructive / filesystem-mutating / remote POSIX tools (`rm`, `mv`, `cp`, `mkdir`, `ssh`, etc.) skip `--help` completely and fall through to `man` (BSD `getopt` stops at the first non-option arg, so `rm -rf dir --help` would delete `dir`).
+- Interpreters/shells (`python*`, `node`, `sh`, `bash`, etc.) strip positional arguments and run `<cmd> --help` only so scripts are never executed.
+- Safe commands preserve the complete parsed argv prefix (`cmd --profile prod --help`) with lexical quoting removed via `${(@Q)words}` and stdin closed (`</dev/null`).
 
 ### Man Page Parsing (`_finsh_parse_man`)
 
 Last resort for BSD/POSIX tools (ssh, cp, find) with no `--help`.
-Called as: `man -P cat $cmd | col -bx`; result cached in `_FINSH_HELP_CACHE["man:$cmd"]`.
+Called via `_finsh_run_with_timeout 3 man -P cat $cmd </dev/null | col -bx`; result cached in `_FINSH_HELP_CACHE["man:$cmd"]`.
 
 Section headers: all-uppercase, no colon, length ≤40 (e.g. `COMMANDS`, `OPTIONS`).
 
-- `subcmds`: 3–12 space indent + lowercase-hyphen name + `" ["` or end-of-line (the `" ["` requirement filters prose lines like "target-session is tried as...")
+- `subcmds`: 3–12 space indent + identifier + `" ["` or end-of-line (the `" ["` requirement filters prose lines like "target-session is tried as...")
 - `opts`: `--flag` lines + single-dash `-x` / `-xy` (3–12 spaces + 1+ spaces)
 - `other` (DESCRIPTION etc.): BSD inline options — `3–12 spaces + -x + 1+ spaces` (captures ssh/cp-style options embedded in DESCRIPTION)
 
@@ -216,11 +218,16 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | 25 | Fuzzy completion fails below `my\ dir/` | Apply `(Q)` to the lookup directory before globbing |
 | 26 | Autosuggestions become stale at `HISTSIZE` | Track `HISTCMD` and invalidate the event cache on `accept-line` |
 | 27 | Help fallback turns `cmd --profile prod` into `cmd prod` | Preserve the complete argv prefix and remove only lexical quoting |
-| 28 | Tab overwrites or scrolls a multiline prompt | The scroll comes from changing `POSTDISPLAY`'s row count around a `zle -M` call, not from `zle -M` itself. Keep history `POSTDISPLAY` intact until `zle -M` has run, then clear it in pre-redraw. Ordinary cycle Tabs may reprint while `POSTDISPLAY` stays empty |
+| 28 | Tab overwrites or scrolls a multiline prompt | The scroll comes from changing `POSTDISPLAY`'s row count around a `zle -M` call, not from `zle -M` itself. Clear any wrapped history `POSTDISPLAY` + `zle reset-prompt` before drawing a new `zle -M` list; ordinary cycle Tabs may reprint while `POSTDISPLAY` stays empty; unique matches skip `zle -M` |
 | 29 | `~/sdf<Tab>` dumps every home-directory entry | A non-empty path basename with no fuzzy match exits silently instead of falling back to the full directory pool |
 | 30 | Wide candidate list overwrites a multiline prompt (`cd ~/dev/v<Tab>` with ~20 dirs) | Join rows with `(F)` (real newlines), clip every candidate and `(+N more)` hint to `COLUMNS - 1` terminal cells, wrap combined rows at `>= cols`, and clear a wrapped history autosuggestion with `reset-prompt` before drawing. No emitted row may reach terminal width, or ZLE undercounts auto-wrapped rows |
 | 31 | `cd ~/d<Tab>v<Tab>` becomes `edcd ~/dev/ (+1 more)v/` | `_finsh_suffix` is a nested completion widget that owns ZLE's status area. Keep path menus unbracketed, do not call `zle -M` after it in the same outer widget, and preserve cycle state when it becomes `LASTWIDGET` |
-| 32 | Explicit `suffix:fg=8`/`fg=245` is overwritten | A style value is not ownership evidence. Replace only the exact entry recorded by `_FINSH_NATIVE_SUFFIX_STYLE_OWNED`; otherwise preserve every explicit `suffix:*` style |
+| 32 | Explicit `suffix:fg=8`/`fg=245` is overwritten | A style value is not ownership evidence. Replace only the exact entry recorded by `_FINSH_NATIVE_SUFFIX_STYLE_OWNED`; otherwise preserve every explicit `suffix:*` style (and avoid `(b)` without `~`) |
+| 33 | `rm file -<Tab>` / `sh script -<Tab>` executes destructive or interpreter args | Gate `--help` via `_finsh_help_safe_cmd`: block POSIX/destructive tools (fall back to `man`), truncate interpreters to `<cmd> --help`, and attach `</dev/null` |
+| 34 | `[id].tsx` fails to match `[` and Pass 2c is unreachable | Remove `(b)` from `${(M)pool:#${first}*}` (where `GLOB_SUBST` is off) and remove dead Pass 2c |
+| 35 | `compadd -Qa`, `-S/`, `-k hash` misparsed | Parse `-a`/`-k` as boolean flags (with `(@kP)` for hashes) and consume inline option values instead of setting `skip_next=1` |
+| 36 | `j <Tab>` in a non-empty directory lists files instead of history | Skip `_finsh_try_curdir` empty-word interception when `_FINSH_SEG_CMD` is in `_FINSH_JUMP_CMDS` |
+| 37 | `$HOME/path<Tab>` hijacked by `$VAR` branch | Require `word != */*` for `$VAR` completion so `$VAR/path` routes to path completion |
 
 ---
 
@@ -233,6 +240,9 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | `_FINSH_CANDS_PATH` | `typeset -gi` | 1 when candidates are shell-quoted path basenames |
 | `_FINSH_PATH_DIR` | `typeset -g` | Real lookup directory used to identify directory candidates |
 | `_FINSH_SUFFIX_WORD` | `typeset -g` | Full lexical path word staged for the dedicated native suffix completion widget |
+| `_FINSH_DIR_HINT_STYLE` | `typeset -g` | Style for native auto-removable directory `/` suffix (default: `fg=250`) |
+| `_FINSH_NATIVE_SUFFIX_STYLE_OWNED` | `typeset -g` | Tracks the exact `suffix:` style added by finsh for safe updates on re-source |
+| `_FINSH_SUGGEST_STYLE` | `typeset -g` | Highlight style for history autosuggestions (default: `fg=8`) |
 | `_FINSH_DISPLAY_TMP` | `typeset -g` | Cell-width-clipped output from `_finsh_clip_display` |
 | `_FINSH_IDX` | `typeset -gi` | Current selection index (1-based; 0 = show mode, no selection) |
 | `_FINSH_PFX` | `typeset -g` | Fixed LBUFFER prefix before the candidate word (unchanged during show/cycle) |
@@ -246,7 +256,9 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | `_FINSH_HELP_CACHE` | `typeset -gA` | `--help` and man-page output cache; key = command words or `"man:$cmd"` |
 | `_FINSH_PARSE_SUBCMDS` | `typeset -ga` | Output of `_finsh_parse_help` / `_finsh_parse_man`: subcommand list |
 | `_FINSH_PARSE_OPTS` | `typeset -ga` | Output of `_finsh_parse_help` / `_finsh_parse_man`: `--flag` list |
+| `_FINSH_OPT_RE` | `typeset -g` | Shared ERE for extracting `--flag` options from help and man output |
 | `_FINSH_RE_ESCAPED` | `typeset -g` | Output of `_finsh_re_escape`: ERE-escaped string for use in `=~` patterns |
+| `_FINSH_TILDE_TMP` | `typeset -g` | Output of `_finsh_expand_tilde`: path with leading `~` / `~/` expanded |
 | `_FINSH_POOL_TMP` | `typeset -ga` | Output of `_finsh_collect_subcmd_pool`: collected candidate pool |
 | `_FINSH_REG_TMP` | `typeset -gi` | Output of `_finsh_collect_subcmd_pool`: 1 if a registered completion fn was found |
 | `_FINSH_WORD_TMP` | `typeset -g` | Output of `_finsh_collect_subcmd_pool`: word, possibly with `"--"` prepended |
@@ -261,3 +273,4 @@ Plugin chaining: `zle -A accept-line _finsh_orig_accept_line` saves whatever `ac
 | `_FINSH_JUMP_CMDS` | `typeset -ga` | Jump command names (default: `(j)`); set before sourcing to override |
 | `_FINSH_DIR_HIST` | `typeset -ga` | Directory visit history (full paths, most-recently-visited first; cap 500) |
 | `_FINSH_DIR_HIST_FILE` | `typeset -g` | Persistence path for `_FINSH_DIR_HIST` (`$XDG_DATA_HOME/finsh/dir_hist`) |
+| `_FINSH_LIB_ONLY` | env / string | When non-empty before sourcing, loads functions/state only without ZLE/hook side effects (used by tests) |

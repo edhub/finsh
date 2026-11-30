@@ -1,15 +1,14 @@
 # ─────────────────────────────────────────────────────────────────────────────
-# finsh.zsh — Fish-inspired fuzzy tab completion for zsh
+# finsh.plugin.zsh — Fish-inspired fuzzy tab completion for zsh
 #
 # Inspired by Fish shell's completion UX + ble.sh's implementation approach.
 # Core idea: collect raw candidates at the ZLE layer, bypassing zsh's prefix
 # filtering truncation entirely.
 #
-# Matching priority (descending; first match wins):
+# Matching priority (descending; first match wins, after first-letter pre-filter):
 #   Pass 1  – exact prefix              "pi"      → pi-claude
-#   Pass 2a – substring                 "claude"  → pi-claude
-#   Pass 2b – head-anchored subsequence "piclaud" → pi-claude  (p anchored, iclaud ⊆ i-claude)
-#   Pass 2c – pure subsequence          "pclaud"  → pi-claude  (*p*c*l*a*u*d*)
+#   Pass 2a – substring                 "pi"      → papillon
+#   Pass 2b – head-anchored subsequence "piclaud" / "pclaud" → pi-claude
 #
 # Completion behaviour:
 #   First Tab   – fuzzy filter → display candidate list via zle -M, no fill (show mode)
@@ -24,23 +23,26 @@
 #   Subcommands  – with a registered completion function: use zle -C to establish
 #                  a proper completion context, hook compadd to capture candidates
 #                – without a registered completion function: parse $cmd --help output (state machine)
+#                – final fallback: parse man page via `man -P cat`
 #   Paths        – glob current directory level, filter by filename component
 # ─────────────────────────────────────────────────────────────────────────────
 
 # ── Auto-initialise the completion system ────────────────────────────────────
 # If compinit hasn't run yet ($_comps is empty), initialise automatically.
 # On macOS, the Homebrew completion directory (_docker, _gh, etc.) is added to
-# fpath automatically.
-() {
-    emulate -L zsh
-    [[ -n "${_comps-}" ]] && return   # compinit already ran, skip
-    if [[ "$OSTYPE" == darwin* ]]; then
-        local _site="${HOMEBREW_PREFIX:-/opt/homebrew}/share/zsh/site-functions"
-        [[ -d "$_site" ]] && (( ! ${fpath[(I)$_site]} )) && fpath=("$_site" $fpath)
-    fi
-    autoload -Uz compinit
-    compinit -d ~/.zcompdump
-}
+# fpath automatically.  Skipped when _FINSH_LIB_ONLY=1 (used by unit tests).
+if [[ -z "${_FINSH_LIB_ONLY-}" ]]; then
+    () {
+        emulate -L zsh
+        (( $#_comps )) && return   # compinit already ran, skip
+        if [[ "$OSTYPE" == darwin* ]]; then
+            local _site="${HOMEBREW_PREFIX:-/opt/homebrew}/share/zsh/site-functions"
+            [[ -d "$_site" ]] && (( ! ${fpath[(I)$_site]} )) && fpath=("$_site" $fpath)
+        fi
+        autoload -Uz compinit
+        compinit -d "${ZDOTDIR:-$HOME}/.zcompdump"
+    }
+fi
 
 # Global staging area for the compadd hook.
 # (Functions called inside a completion context cannot access local variables
@@ -70,18 +72,22 @@ typeset -g  _FINSH_RBUF=""          # RBUFFER to restore after filling a candida
 # highlight context until the user confirms it. Use the same light gray for finsh
 # without overriding an explicit user suffix style or `zle_highlight=(none)`.
 : ${_FINSH_DIR_HINT_STYLE:=fg=250}; typeset -g _FINSH_DIR_HINT_STYLE
+# Highlight style for history autosuggestions (customisable before sourcing).
+: ${_FINSH_SUGGEST_STYLE:=fg=8}; typeset -g _FINSH_SUGGEST_STYLE
 # Tracks the suffix style finsh itself added so re-sourcing can update it without
 # mistaking it for an explicit user style.
 typeset -g _FINSH_NATIVE_SUFFIX_STYLE_OWNED="${_FINSH_NATIVE_SUFFIX_STYLE_OWNED-}"
 _finsh_enable_native_suffix_highlight() {
+    emulate -L zsh
     typeset -ga zle_highlight
     local _owned="$_FINSH_NATIVE_SUFFIX_STYLE_OWNED"
     local _owned_entry="suffix:${_owned}" _desired="suffix:${_FINSH_DIR_HINT_STYLE}"
 
     # Only remove a style when this process has a reliable marker proving that
     # finsh added it. An unowned suffix:fg=8/fg=245 may be explicit user config.
+    # Under NO_GLOB_SUBST, do NOT apply (b) to _owned_entry — plain literal match.
     if [[ -n "$_owned" ]]; then
-        zle_highlight=( ${zle_highlight:#${(b)_owned_entry}} )
+        zle_highlight=( ${zle_highlight:#${_owned_entry}} )
     fi
 
     _FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
@@ -89,7 +95,7 @@ _finsh_enable_native_suffix_highlight() {
     zle_highlight+=( "$_desired" )
     _FINSH_NATIVE_SUFFIX_STYLE_OWNED="$_FINSH_DIR_HINT_STYLE"
 }
-_finsh_enable_native_suffix_highlight
+[[ -z "${_FINSH_LIB_ONLY-}" ]] && _finsh_enable_native_suffix_highlight
 
 # Output array for _finsh_filter (avoids subshell; results written directly to global array).
 typeset -ga _FINSH_FILTERED
@@ -100,6 +106,9 @@ typeset -gA _FINSH_HELP_CACHE
 # Output arrays for _finsh_parse_help (avoids subshell).
 typeset -ga _FINSH_PARSE_SUBCMDS   # parsed subcommand list
 typeset -ga _FINSH_PARSE_OPTS      # parsed --flag list
+
+# Shared ERE for long options (with optional short option prefix) in help/man output.
+typeset -g _FINSH_OPT_RE='^[[:space:]]+((-[a-zA-Z0-9]+,?[[:space:]]+)?)(--([a-zA-Z][a-zA-Z0-9-]*))'
 
 # History autosuggestion state.
 typeset -g _FINSH_SUGGESTION=""         # current suggestion suffix (POSTDISPLAY content)
@@ -118,15 +127,57 @@ typeset -ga _FINSH_POOL_TMP=()   # collected candidate pool
 typeset -gi _FINSH_REG_TMP=0     # whether a registered completion function exists (0/1)
 typeset -g  _FINSH_WORD_TMP=""   # word possibly modified by the collector (opts-only tools prepend "--")
 
-# Output variable for _finsh_re_escape (avoids subshell).
+# Output variables for _finsh_re_escape and _finsh_expand_tilde (avoids subshell).
 typeset -g  _FINSH_RE_ESCAPED=""
+typeset -g  _FINSH_TILDE_TMP=""
 
 # Directory history for `j` completion (full paths, most-recently-visited first).
 typeset -ga _FINSH_DIR_HIST=()
 typeset -g  _FINSH_DIR_HIST_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/finsh/dir_hist"
-if [[ -f "$_FINSH_DIR_HIST_FILE" ]]; then
+if [[ -z "${_FINSH_LIB_ONLY-}" && -f "$_FINSH_DIR_HIST_FILE" ]]; then
     _FINSH_DIR_HIST=( ${(f)"$(<$_FINSH_DIR_HIST_FILE)"} )
 fi
+
+# ── Shared state & display helpers ────────────────────────────────────────────
+_finsh_clear_sug_highlight() {
+    region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+}
+
+_finsh_reset_state() {
+    _FINSH_SHOW_MODE=0
+    _FINSH_SHOW_POOL=()
+    _FINSH_SHOW_WORD_PFX=""
+    _FINSH_CANDS=()
+    _FINSH_IDX=0
+    _FINSH_TOTAL=0
+    _FINSH_PFX=""
+    _FINSH_RBUF=""
+    _FINSH_CANDS_PATH=0
+    _FINSH_PATH_DIR=""
+}
+
+# Expand a leading "~" or "~/" to $HOME without affecting "~otheruser".
+_finsh_expand_tilde() {
+    emulate -L zsh
+    local _p="$1"
+    if [[ "$_p" == "~" || "$_p" == "~/"* ]]; then
+        _FINSH_TILDE_TMP="${HOME}${_p#\~}"
+    else
+        _FINSH_TILDE_TMP="$_p"
+    fi
+}
+
+# Run an external command with a hard timeout and /dev/null stdin.
+# Usage: _finsh_run_with_timeout <seconds> <cmd> [args...]
+_finsh_run_with_timeout() {
+    emulate -L zsh
+    local _secs="$1"; shift
+    if (( ${+commands[timeout]} )); then
+        command timeout "$_secs" "$@" </dev/null
+    else
+        command perl -e 'alarm shift; exec @ARGV' "$_secs" "$@" </dev/null
+    fi
+}
 
 # ── Comma-list helper ─────────────────────────────────────────────────────────
 # Parse one comma-separated alias line from --help output and append valid
@@ -254,8 +305,10 @@ _finsh_parse_help() {
             elif [[ -n "$_cmdname" && "$_line" =~ '^[[:space:]]{1,8}'"${_cmdname_re}"'[[:space:]]' ]]; then
                 [[ "$_line" =~ '^[[:space:]]{1,8}'"${_cmdname_re}"'[[:space:]]+([a-zA-Z][-a-zA-Z0-9]*)' ]] && \
                     _FINSH_PARSE_SUBCMDS+=("$match[1]")
-            # Plain line: 1-8 space indent + lowercase first word (section already scopes it)
-            elif [[ "$_line" =~ '^[[:space:]]{1,8}([a-zA-Z][-a-zA-Z0-9]*)' ]]; then
+            # Plain line: lowercase first word, or uppercase subcommand (e.g. AWS S3/EC2)
+            # followed by 2+ spaces or end-of-line (filters out wrapped uppercase prose).
+            elif [[ "$_line" =~ '^[[:space:]]{1,8}([a-z][-a-zA-Z0-9]*|[A-Z][-a-zA-Z0-9]*)([[:space:]]{2,}|$)' ]] \
+              || [[ "$_line" =~ '^[[:space:]]{1,8}([a-z][-a-zA-Z0-9]*)' ]]; then
                 _FINSH_PARSE_SUBCMDS+=("$match[1]")
             fi
             ;;
@@ -263,7 +316,7 @@ _finsh_parse_help() {
         opts)
             # --flag lines, with or without a -x, short-option prefix
             # (-[a-zA-Z0-9]+ supports multi-char short options like -nv, -nc, -4)
-            if [[ "$_line" =~ '^[[:space:]]+((-[a-zA-Z0-9]+,?[[:space:]]+)?)(--([a-zA-Z][a-zA-Z0-9-]*))' ]]; then
+            if [[ "$_line" =~ "$_FINSH_OPT_RE" ]]; then
                 _FINSH_PARSE_OPTS+=("--$match[4]")
             fi
             ;;
@@ -273,7 +326,7 @@ _finsh_parse_help() {
         flat)
             # Heuristic parsing (tools without sections, e.g. git)
             # --flag lines
-            if [[ "$_line" =~ '^[[:space:]]+((-[a-zA-Z0-9]+,?[[:space:]]+)?)(--([a-zA-Z][a-zA-Z0-9-]*))' ]]; then
+            if [[ "$_line" =~ "$_FINSH_OPT_RE" ]]; then
                 _FINSH_PARSE_OPTS+=("--$match[4]")
             # Comma list
             elif [[ "$_line" =~ '^[[:space:]]{2,8}[a-zA-Z][-a-zA-Z0-9]*,' ]]; then
@@ -359,7 +412,7 @@ _finsh_parse_man() {
 
         opts)
             # Long options (with or without a -x, short-option prefix)
-            if [[ "$_line" =~ '^[[:space:]]+((-[a-zA-Z0-9]+,?[[:space:]]+)?)(--([a-zA-Z][a-zA-Z0-9-]*))' ]]; then
+            if [[ "$_line" =~ "$_FINSH_OPT_RE" ]]; then
                 _FINSH_PARSE_OPTS+=("--$match[4]")
             # Single-dash short options (1-2 chars, followed by 1+ spaces)
             elif [[ "$_line" =~ '^[[:space:]]{3,12}(-[a-zA-Z0-9][a-zA-Z0-9]?)[[:space:]]+' ]]; then
@@ -395,7 +448,10 @@ _finsh_filter() {
     # First-letter pre-filter: all passes require the candidate's first letter to
     # match word[1], preventing pure subsequence from matching large unrelated pools
     # (e.g. *p*i*c*l*i* hitting the entire command list).
-    pool=( ${(M)pool:#${(b)word[1]}*} )
+    # Note: do NOT apply (b) here — GLOB_SUBST is off, so literal ${first}*
+    # avoids double-escaping leading '[', '*', '?' etc.
+    local first="${word[1]}"
+    pool=( ${(M)pool:#${first}*} )
     (( $#pool )) || return
 
     local w="${(b)word}"   # escape glob metacharacters for literal matching
@@ -405,7 +461,7 @@ _finsh_filter() {
     r=( ${(M)pool:#${~w}*} )
     if (( $#r )); then _FINSH_FILTERED=( "${r[@]}" ); return; fi
 
-    # Pass 2a ── substring
+    # Pass 2a ── substring (same first letter)
     r=( ${(M)pool:#*${~w}*} )
     if (( $#r )); then _FINSH_FILTERED=( "${r[@]}" ); return; fi
 
@@ -414,19 +470,14 @@ _finsh_filter() {
     local head_pat="${(b)word[1]}" i
     for (( i = 2; i <= $#word; i++ )); do head_pat+="*${(b)word[i]}"; done
     head_pat+="*"
-    r=( ${(M)pool:#${~head_pat}} )
-    if (( $#r )); then _FINSH_FILTERED=( "${r[@]}" ); return; fi
-
-    # Pass 2c ── pure subsequence
-    local seq="*"
-    for (( i = 1; i <= $#word; i++ )); do seq+="${(b)word[i]}*"; done
-    _FINSH_FILTERED=( ${(M)pool:#${~seq}} )
+    _FINSH_FILTERED=( ${(M)pool:#${~head_pat}} )
 }
 
 # Return success when a path candidate resolves to a directory.  Candidates are
 # basenames; _FINSH_PATH_DIR keeps filesystem lookup separate from display and
 # insertion so the trailing slash remains only a visual hint.
 _finsh_path_candidate_is_dir() {
+    emulate -L zsh
     (( _FINSH_CANDS_PATH )) && [[ -n "$_FINSH_PATH_DIR" ]] || return 1
     local _name="${(Q)1}" _root="${_FINSH_PATH_DIR%/}"
     [[ -d "${_root}/${_name}" ]]
@@ -445,6 +496,7 @@ _finsh_apply_suffix() {
 # status area while applying the suffix, so callers must not issue zle -M again
 # in the same outer widget invocation (Bug 31).
 _finsh_apply_path_suffix() {
+    emulate -L zsh
     _finsh_path_candidate_is_dir "$1" || return 1
     local -a _parts=( ${(z)LBUFFER} )
     _FINSH_SUFFIX_WORD="${_parts[-1]-}"
@@ -504,7 +556,13 @@ _finsh_show_candidates() {
     local -i line_vis_len=0 i item_vis_len=0 is_dir=0
 
     for (( i = 1; i <= $#_FINSH_CANDS; i++ )); do
-        _cand_disp="${(Q)_FINSH_CANDS[$i]}"   # (Q) strips one level of shell quoting; no-op for plain strings
+        # Only path candidates are stored shell-quoted; non-path items (such as
+        # j entries or compadd words) must not have quotes/backslashes stripped.
+        if (( _FINSH_CANDS_PATH )); then
+            _cand_disp="${(Q)_FINSH_CANDS[$i]}"
+        else
+            _cand_disp="${_FINSH_CANDS[$i]}"
+        fi
         is_dir=0
         _finsh_path_candidate_is_dir "${_FINSH_CANDS[$i]}" && is_dir=1
         item_vis_len=${(m)#_cand_disp}
@@ -570,7 +628,107 @@ _finsh_show_candidates() {
     zle -M -- "${(F)out}"   # (F) joins with real newlines; (j:\n:) would emit literal \n
 }
 
+# Present filtered candidates: fill immediately on a single match, or enter show
+# mode and render the candidate list on multiple matches.
+# Usage: _finsh_present_candidates <pfx> <is_path:0|1> <path_dir> <word_pfx> <show_arr> <pool_arr>
+# All locals use _fp_ prefix so zsh dynamic scoping cannot shadow caller arrays.
+_finsh_present_candidates() {
+    emulate -L zsh
+    local _fp_pfx="$1" _fp_path_dir="$3" _fp_word_pfx="$4"
+    local -i _fp_is_path=$2
+    local -a _fp_show=( "${(@P)5}" )
+    local -a _fp_pool=( "${(@P)6}" )
+
+    _FINSH_CANDS_PATH=$_fp_is_path
+    _FINSH_PATH_DIR="$_fp_path_dir"
+
+    if (( $#_fp_show == 1 )); then
+        local _fp_fill="${_fp_show[1]}"
+        (( _fp_is_path )) && _fp_fill="${(q)_fp_fill}"
+        LBUFFER="${_fp_pfx}${_fp_fill}"
+        RBUFFER="$_FINSH_RBUF"
+        (( _fp_is_path )) && _finsh_apply_path_suffix "$_fp_fill"
+        zle reset-prompt
+        return 0
+    fi
+
+    _FINSH_TOTAL=$#_fp_show
+    (( _FINSH_MAX_CANDS > 0 && $#_fp_show > _FINSH_MAX_CANDS )) && _fp_show=( "${(@)_fp_show[1,$_FINSH_MAX_CANDS]}" )
+    if (( _fp_is_path )); then
+        _FINSH_CANDS=( "${(@q)_fp_show}" )
+    else
+        _FINSH_CANDS=( "${_fp_show[@]}" )
+    fi
+    _FINSH_PFX="$_fp_pfx"
+    _FINSH_IDX=0
+    _FINSH_SHOW_MODE=1
+    _FINSH_SHOW_POOL=( "${_fp_pool[@]}" )
+    _FINSH_SHOW_WORD_PFX="$_fp_word_pfx"
+    _finsh_show_candidates
+}
+
 # ── compadd capture implementation ───────────────────────────────────────────
+# Parse compadd arguments per zsh manual semantics:
+#   - -O/-D/-A anywhere in a flag cluster: internal array filtering, skip call
+#   - -a/-k: boolean mode switches affecting all positional args (including after --)
+#   - arg-taking flags (-P -S -p -s -W -d -J -V -X -x -r -R -M -F -E -I -i -t -o):
+#     consume the remainder of the current flag token if inline (e.g. -S/, -qS=),
+#     or skip the next token only when the flag sits at the end of the token.
+# Locals use _fc_ prefix so dynamic scoping cannot shadow caller arrays passed to -a/-k.
+_finsh_compadd_hook() {
+    emulate -L zsh
+    local -i _fc_i=1 _fc_j _fc_skip=0 _fc_end_opts=0
+    local _fc_mode="" _fc_arg _fc_ch _fc_w
+    local -a _fc_words=()
+
+    while (( _fc_i <= $# )); do
+        _fc_arg="${@[$_fc_i]}"
+        if (( _fc_skip )); then
+            _fc_skip=0; (( _fc_i++ )); continue
+        fi
+        if (( _fc_end_opts )); then
+            _fc_words+=( "$_fc_arg" )
+            (( _fc_i++ )); continue
+        fi
+        if [[ "$_fc_arg" == "--" ]]; then
+            _fc_end_opts=1
+        elif [[ "$_fc_arg" == -?* ]]; then
+            for (( _fc_j = 2; _fc_j <= ${#_fc_arg}; _fc_j++ )); do
+                _fc_ch="${_fc_arg[$_fc_j]}"
+                case "$_fc_ch" in
+                    O|A|D) return 0 ;;
+                    a) _fc_mode="a" ;;
+                    k) _fc_mode="k" ;;
+                    P|S|p|s|W|d|J|V|X|x|r|R|M|F|t|o|E|I|i)
+                        (( _fc_j == ${#_fc_arg} )) && _fc_skip=1
+                        break
+                        ;;
+                esac
+            done
+        else
+            _fc_words+=( "$_fc_arg" )
+        fi
+        (( _fc_i++ ))
+    done
+
+    case "$_fc_mode" in
+        a)
+            for _fc_w in "${_fc_words[@]}"; do
+                [[ -n "$_fc_w" ]] && (( ${(P)#_fc_w} )) && _FINSH_POOL+=( "${(@P)_fc_w}" )
+            done
+            ;;
+        k)
+            for _fc_w in "${_fc_words[@]}"; do
+                [[ -n "$_fc_w" ]] && (( ${(P)#_fc_w} )) && _FINSH_POOL+=( "${(@kP)_fc_w}" )
+            done
+            ;;
+        *)
+            _FINSH_POOL+=( "${_fc_words[@]}" )
+            ;;
+    esac
+    return 0
+}
+
 # Must be defined at the top level (global scope) so that the completion widget
 # created by zle -C can call it.
 #
@@ -585,32 +743,7 @@ _finsh_capture() {
     # "do you wish to see all N possibilities?" after the context exits.
     # Always return 0 (simulate success) so completion functions don't fall
     # back to alternative branches and miss candidates.
-    function compadd() {
-        local i=1 skip_next=0
-        while (( i <= $# )); do
-            if (( skip_next )); then skip_next=0; (( i++ )); continue; fi
-            case "${@[i]}" in
-                # -O/-D/-A are internal array operations; skip the entire call
-                -[ODA]) return 0 ;;
-                # -a/-k: expand array / hash keys
-                -a)  (( i++ )); [[ -n "${@[i]}" ]] && _FINSH_POOL+=( "${(@P)${@[i]}}" ) ;;
-                -k)  (( i++ )); [[ -n "${@[i]}" ]] && _FINSH_POOL+=( "${(kP)${@[i]}}" ) ;;
-                # Flags that take one argument: skip flag + argument
-                # Per zsh manual compadd: -P -S -p -s -W -d -J -V -X -x -r -R -M -F -E -I -i
-                # Also keeping -t -o (non-standard but seen in the wild); false positives are harmless
-                -[PSpsWdJVXxrRMFtoEIi]) skip_next=1 ;;
-                # Everything after -- is a candidate word
-                --)  (( i++ )); _FINSH_POOL+=( "${@[$i,-1]}" ); return 0 ;;
-                # Other flags (including combined flags like -qS, -ld, -QS, etc.)
-                # If the flag string contains a character that takes an argument, set skip_next
-                -*)  [[ "${@[i]}" =~ '[PSpsWdJVXxrRMFtoEIi]' ]] && skip_next=1 ;;
-                # Actual candidate word
-                *)   _FINSH_POOL+=( "${@[i]}" ) ;;
-            esac
-            (( i++ ))
-        done
-        return 0
-    }
+    function compadd() { _finsh_compadd_hook "$@"; }
 
     # Trigger completion in priority order
     if   (( ${+functions[_main_complete]} )); then _main_complete
@@ -646,17 +779,17 @@ _finsh_try_path() {
     # When base is less than 1 character, do nothing.
     (( ${#base} >= 1 )) || { [[ "$_word" == */ ]] && zle complete-word; return 0; }
 
-    local xdir="${dir/#\~/$HOME}"   # expand ~ (~ does not expand inside double quotes)
-    xdir="${(Q)xdir}"                # remove shell quoting (e.g. "my\ dir") for filesystem lookup
-    local sep="${dir%/}/"           # normalise separator: strip trailing / then add it back,
-                                    # avoiding double slashes when dir="/"
-    local xbase="${xdir%/}"         # strip trailing / to prevent "//" in path concatenation
-    _FINSH_PATH_DIR="${xbase:-/}"
+    _finsh_expand_tilde "$dir"
+    local xdir="${(Q)_FINSH_TILDE_TMP}"   # remove shell quoting (e.g. "my\ dir") for filesystem lookup
+    local sep="${dir%/}/"                  # normalise separator: strip trailing / then add it back,
+                                           # avoiding double slashes when dir="/"
+    local xbase="${xdir%/}"                # strip trailing / to prevent "//" in path concatenation
+    local path_dir="${xbase:-/}"
     local -a names
     if [[ -z "$xbase" ]]; then
-        names=( /*(.DN) /*(/DN) /*(@DN) )     # root dir: glob directly, results are /Applications etc.
+        names=( /*(DN) )     # root dir: glob directly, results are /Applications etc.
     else
-        names=( "${xbase}"/*(.DN) "${xbase}"/*(/DN) "${xbase}"/*(@DN) )
+        names=( "${xbase}"/*(DN) )
     fi
     names=( "${names[@]#${xbase}/}" )  # strip directory prefix, keep only filenames
 
@@ -668,24 +801,7 @@ _finsh_try_path() {
     (( $#_FINSH_FILTERED )) || return 0
     local -a show=( "${_FINSH_FILTERED[@]}" )
 
-    _FINSH_CANDS_PATH=1              # path candidates are quoted; directories get a display-only / hint
-    if (( $#show == 1 )); then
-        LBUFFER="${_prefix}${sep}${(q)show[1]}"   # (q): escape spaces and shell metacharacters in filename
-        RBUFFER="$_FINSH_RBUF"
-        _finsh_apply_path_suffix "${(q)show[1]}"
-        zle reset-prompt
-        return 0
-    fi
-
-    _FINSH_TOTAL=$#show
-    (( _FINSH_MAX_CANDS > 0 && $#show > _FINSH_MAX_CANDS )) && show=( "${(@)show[1,$_FINSH_MAX_CANDS]}" )
-    _FINSH_CANDS=( "${(@q)show}" )   # store shell-quoted form; display strips (Q); cycle/fill uses directly
-    _FINSH_PFX="${_prefix}${sep}"
-    _FINSH_IDX=0
-    _FINSH_SHOW_MODE=1
-    _FINSH_SHOW_POOL=( "${names[@]}" )   # save full RAW filename pool for live re-filtering
-    _FINSH_SHOW_WORD_PFX=""              # path completion needs no word-prefix transformation
-    _finsh_show_candidates
+    _finsh_present_candidates "${_prefix}${sep}" 1 "$path_dir" "" show names
     return 0
 }
 
@@ -698,7 +814,7 @@ _finsh_try_curdir() {
     emulate -L zsh
     setopt extendedglob nullglob
     local _word="$1" _prefix="$2"
-    local -a names=( *(.DN) *(/DN) *(@DN) )
+    local -a names=( *(DN) )
     (( $#names )) || return 1
 
     _finsh_filter "$_word" "${names[@]}"
@@ -711,32 +827,15 @@ _finsh_try_curdir() {
         return 1
     fi
 
-    _FINSH_CANDS_PATH=1
-    _FINSH_PATH_DIR="$PWD"
-    if (( $#show == 1 )); then
-        LBUFFER="${_prefix}${(q)show[1]}"
-        RBUFFER="$_FINSH_RBUF"
-        _finsh_apply_path_suffix "${(q)show[1]}"
-        zle reset-prompt
-        return 0
-    fi
-
-    _FINSH_TOTAL=$#show
-    (( _FINSH_MAX_CANDS > 0 && $#show > _FINSH_MAX_CANDS )) && show=( "${(@)show[1,$_FINSH_MAX_CANDS]}" )
-    _FINSH_CANDS=( "${(@q)show}" )
-    _FINSH_PFX="$_prefix"
-    _FINSH_IDX=0
-    _FINSH_SHOW_MODE=1
-    _FINSH_SHOW_POOL=( "${names[@]}" )
-    _FINSH_SHOW_WORD_PFX=""
-    _finsh_show_candidates
+    _finsh_present_candidates "$_prefix" 1 "$PWD" "" show names
     return 0
 }
 
 # ── Shell-segment command resolution ─────────────────────────────────────────
-# Resolve the command in the current segment and skip wrapper commands.  Keeping
-# this in one helper ensures command-position detection and subcommand collection
-# agree for prefixes such as "env FOO=bar".
+# Resolve the command in the current segment and skip wrapper commands, wrapper
+# flags, and inline shell variable assignments. Keeping this in one helper
+# ensures command-position detection and subcommand collection agree for
+# prefixes such as "env -i FOO=bar" or "RUSTC_WRAPPER='' cargo".
 _finsh_resolve_segment() {
     emulate -L zsh
     local _prefix="$1"
@@ -747,27 +846,137 @@ _finsh_resolve_segment() {
     local _ti
     for (( _ti = 1; _ti <= ${#_FINSH_SEG_TOKENS}; _ti++ )); do
         case "${_FINSH_SEG_TOKENS[$_ti]}" in
-            '&&'|'||'|';'|'|') _FINSH_SEG_START=$(( _ti + 1 )) ;;
+            '&&'|'||'|';'|'|'|'|&'|'&'|'(') _FINSH_SEG_START=$(( _ti + 1 )) ;;
         esac
     done
 
-    _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
-    while [[ -n "$_FINSH_SEG_CMD" ]]; do
-        case "$_FINSH_SEG_CMD" in
-            sudo|command|exec|noglob|nocorrect|nice|ionice|strace|ltrace|time|doas|pkexec)
+    local _tok _flag_takes_arg
+    while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+        _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+        # Skip inline shell variable assignments (e.g. FOO=bar cmd)
+        if [[ "$_tok" =~ '^[A-Za-z_][A-Za-z0-9_]*=' ]]; then
+            (( _FINSH_SEG_START++ ))
+            continue
+        fi
+        case "$_tok" in
+            sudo|doas)
                 (( _FINSH_SEG_START++ ))
-                _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    [[ "$_tok" == "--" ]] && { (( _FINSH_SEG_START++ )); break; }
+                    [[ "$_tok" == -* ]] || break
+                    _flag_takes_arg=0
+                    [[ "$_tok" =~ '^-[ugCDhprtUacL]$' ]] && _flag_takes_arg=1
+                    (( _FINSH_SEG_START++ ))
+                    (( _flag_takes_arg )) && (( _FINSH_SEG_START++ ))
+                done
+                ;;
+            nice)
+                (( _FINSH_SEG_START++ ))
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    [[ "$_tok" == "--" ]] && { (( _FINSH_SEG_START++ )); break; }
+                    [[ "$_tok" == -* ]] || break
+                    _flag_takes_arg=0
+                    [[ "$_tok" == "-n" ]] && _flag_takes_arg=1
+                    (( _FINSH_SEG_START++ ))
+                    (( _flag_takes_arg )) && (( _FINSH_SEG_START++ ))
+                done
+                ;;
+            ionice)
+                (( _FINSH_SEG_START++ ))
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    [[ "$_tok" == "--" ]] && { (( _FINSH_SEG_START++ )); break; }
+                    [[ "$_tok" == -* ]] || break
+                    _flag_takes_arg=0
+                    [[ "$_tok" =~ '^-[cnpPu]$' ]] && _flag_takes_arg=1
+                    (( _FINSH_SEG_START++ ))
+                    (( _flag_takes_arg )) && (( _FINSH_SEG_START++ ))
+                done
+                ;;
+            strace|ltrace)
+                (( _FINSH_SEG_START++ ))
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    [[ "$_tok" == "--" ]] && { (( _FINSH_SEG_START++ )); break; }
+                    [[ "$_tok" == -* ]] || break
+                    _flag_takes_arg=0
+                    [[ "$_tok" =~ '^-[eopsuESO]$' ]] && _flag_takes_arg=1
+                    (( _FINSH_SEG_START++ ))
+                    (( _flag_takes_arg )) && (( _FINSH_SEG_START++ ))
+                done
+                ;;
+            exec)
+                (( _FINSH_SEG_START++ ))
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    [[ "$_tok" == "--" ]] && { (( _FINSH_SEG_START++ )); break; }
+                    [[ "$_tok" == -* ]] || break
+                    _flag_takes_arg=0
+                    [[ "$_tok" == "-a" ]] && _flag_takes_arg=1
+                    (( _FINSH_SEG_START++ ))
+                    (( _flag_takes_arg )) && (( _FINSH_SEG_START++ ))
+                done
+                ;;
+            command|noglob|nocorrect|time|pkexec)
+                (( _FINSH_SEG_START++ ))
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    [[ "$_tok" == "--" ]] && { (( _FINSH_SEG_START++ )); break; }
+                    [[ "$_tok" == -* ]] || break
+                    (( _FINSH_SEG_START++ ))
+                done
                 ;;
             env)
                 (( _FINSH_SEG_START++ ))
-                while [[ "${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}" == *=* ]]; do
-                    (( _FINSH_SEG_START++ ))
+                while (( _FINSH_SEG_START <= $#_FINSH_SEG_TOKENS )); do
+                    _tok="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+                    if [[ "$_tok" == "--" ]]; then
+                        (( _FINSH_SEG_START++ )); break
+                    elif [[ "$_tok" == -* ]]; then
+                        _flag_takes_arg=0
+                        [[ "$_tok" =~ '^-[uCSP]$' ]] && _flag_takes_arg=1
+                        (( _FINSH_SEG_START++ ))
+                        (( _flag_takes_arg )) && (( _FINSH_SEG_START++ ))
+                    elif [[ "$_tok" == *=* ]]; then
+                        (( _FINSH_SEG_START++ ))
+                    else
+                        break
+                    fi
                 done
-                _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
                 ;;
             *) break ;;
         esac
     done
+    _FINSH_SEG_CMD="${(Q)_FINSH_SEG_TOKENS[$_FINSH_SEG_START]-}"
+}
+
+# Classify whether executing `<argv...> --help` is safe during Tab completion.
+# On BSD/macOS, tools like rm/mv/mkdir/cp stop option parsing at the first
+# positional argument, so `rm -rf dir --help` would delete `dir` on Tab!
+# Interpreters (python, node, sh, ...) would execute a script argument.
+# Return codes:
+#   0 – safe to execute full prefix + --help
+#   1 – unsafe/destructive/POSIX tool: skip --help completely (let man fallback handle)
+#   2 – interpreter/shell: strip arguments and execute only `<cmd> --help`
+_finsh_help_safe_cmd() {
+    emulate -L zsh
+    case "$1" in
+        rm|rmdir|mv|cp|ln|mkdir|mkfifo|mknod|touch|chmod|chown|chgrp|chflags|\
+        dd|truncate|shred|unlink|tee|ssh|scp|sftp|kill|killall|pkill|\
+        reboot|shutdown|halt|poweroff|open|xdg-open|osascript|diskutil|\
+        mount|umount|fsck|crontab|lp|lpr)
+            return 1
+            ;;
+        sh|bash|zsh|dash|ksh|fish|csh|tcsh|python|python2|python3|perl|ruby|\
+        node|deno|bun|php|lua|awk|gawk|sed|xargs)
+            return 2
+            ;;
+        *)
+            return 0
+            ;;
+    esac
 }
 
 # ── Subcommand / option candidate collection ──────────────────────────────────
@@ -802,13 +1011,13 @@ _finsh_collect_subcmd_pool() {
     # Expand every recorded path into all its components so that any level can
     # be matched: history has /Users/edh/dev/shell/finsh → pool includes
     # "Users", "edh", "dev", "shell", "finsh" (empty leading segment filtered).
-    # Pool format: "component  [/path/prefix]" for every (component, ancestor)
+    # Pool format: "component → /path/prefix" for every (component, ancestor)
     # pair derived from _FINSH_DIR_HIST.  The component is at the front so the
     # first-letter pre-filter and prefix matching work normally.  After the user
-    # selects a candidate, j() extracts the path from the brackets and cds there.
+    # selects a candidate, _finsh_jump() extracts the path after → and cds there.
     if (( ${_FINSH_JUMP_CMDS[(I)$_cmd]} )); then
         if (( $#_FINSH_DIR_HIST == 0 )); then
-            zle -M -- "j: no directory history"
+            zle -M -- "${_cmd}: no directory history"
             return
         fi
         local -a _j_pool=() _jparts=()
@@ -819,7 +1028,9 @@ _finsh_collect_subcmd_pool() {
                 _jseg="${_jparts[$_ji]}"
                 [[ -z "$_jseg" ]] && continue
                 _jpath="/${(j:/:)_jparts[1,$_ji]}"
-                [[ "$_jpath" == "$HOME"* ]] && _jpath="~${_jpath#$HOME}"
+                if [[ "$_jpath" == "$HOME" || "$_jpath" == "$HOME/"* ]]; then
+                    _jpath="~${_jpath#$HOME}"
+                fi
                 _j_pool+=( "${_jseg} → ${_jpath}" )
             done
         done
@@ -827,7 +1038,7 @@ _finsh_collect_subcmd_pool() {
         return
     fi
 
-    if [[ -n "${_comps[$_cmd]-}" ]]; then
+    if (( ${+_comps} )) && [[ "${(t)_comps}" == association* && -n "${_comps[$_cmd]-}" ]]; then
         # ── Registered completion function: use the zle -C capture path ──────
         _FINSH_REG_TMP=1
         # Use zle -C to establish a proper completion context; inside this
@@ -858,39 +1069,41 @@ _finsh_collect_subcmd_pool() {
         { [[ "$_word" == -* ]] && (( ${#${(M)_FINSH_POOL_TMP:#-*}} == 0 )) }
     }; then
         _FINSH_POOL_TMP=()   # discard irrelevant candidates (e.g. filenames); use --help results instead
-        # Preserve the complete argv prefix.  Dropping option tokens while retaining
-        # their values turns "cmd --profile prod" into the unrelated "cmd prod".
+        # Preserve the complete argv prefix when safe.  Dropping option tokens
+        # while retaining their values turns "cmd --profile prod" into "cmd prod".
         # (Q) removes the lexical quoting retained by ${(z)} before direct execution.
         local -a _help_words=( "${(@Q)_pfx_tokens[$_seg_start,-1]}" )
+        local -i _help_safety=0
+        _finsh_help_safe_cmd "${_help_words[1]:t}"
+        _help_safety=$?
+        (( _help_safety == 2 )) && _help_words=( "${_help_words[1]}" )
 
-        # Cache key = joined command words; same subcommand path is only forked once per session
-        local _cache_key="${(j: :)_help_words}"
-        local _help_out
-        if [[ -n "${_FINSH_HELP_CACHE[$_cache_key]+x}" ]]; then
-            _help_out="${_FINSH_HELP_CACHE[$_cache_key]}"
-        else
-            # Timeout: prevent hanging commands from freezing the shell.
-            # Use perl one-liner as a portable timeout (macOS lacks `timeout` by default).
-            if (( ${+commands[timeout]} )); then
-                _help_out="$(command timeout 3 "${_help_words[@]}" --help 2>&1)"
+        if (( _help_safety != 1 )) && {
+            [[ -n "${commands[${_help_words[1]}]-}" ]] || [[ "${_help_words[1]}" == */* && -x "${_help_words[1]}" ]]
+        }; then
+            # Cache key = joined command words; same subcommand path is only forked once per session
+            local _cache_key="${(j: :)_help_words}"
+            local _help_out=""
+            if [[ -n "${_FINSH_HELP_CACHE[$_cache_key]+x}" ]]; then
+                _help_out="${_FINSH_HELP_CACHE[$_cache_key]}"
             else
-                _help_out="$(command perl -e 'alarm 3; exec @ARGV' "${_help_words[@]}" --help 2>&1)"
+                _help_out="$(_finsh_run_with_timeout 3 "${_help_words[@]}" --help 2>&1)"
+                _FINSH_HELP_CACHE[$_cache_key]="$_help_out"
             fi
-            _FINSH_HELP_CACHE[$_cache_key]="$_help_out"
-        fi
 
-        if [[ -n "$_help_out" ]]; then
-            _finsh_parse_help "$_help_out" "${_help_words[1]}"
-            if [[ "$_word" == -* ]]; then
-                _FINSH_POOL_TMP=( "${_FINSH_PARSE_OPTS[@]}" )
-            elif (( $#_FINSH_PARSE_SUBCMDS )); then
-                _FINSH_POOL_TMP=( "${_FINSH_PARSE_SUBCMDS[@]}" )
-            elif (( $#_FINSH_PARSE_OPTS )); then
-                # No subcommands but options exist (e.g. node, hx).
-                # Route to the opts pool; prepend "--" to a non-empty word so
-                # that "bu" can match "--build-sea".
-                _FINSH_POOL_TMP=( "${_FINSH_PARSE_OPTS[@]}" )
-                [[ -n "$_word" ]] && _FINSH_WORD_TMP="--${_word}"
+            if [[ -n "$_help_out" ]]; then
+                _finsh_parse_help "$_help_out" "${_help_words[1]}"
+                if [[ "$_word" == -* ]]; then
+                    _FINSH_POOL_TMP=( "${_FINSH_PARSE_OPTS[@]}" )
+                elif (( $#_FINSH_PARSE_SUBCMDS )); then
+                    _FINSH_POOL_TMP=( "${_FINSH_PARSE_SUBCMDS[@]}" )
+                elif (( $#_FINSH_PARSE_OPTS )); then
+                    # No subcommands but options exist (e.g. node, hx).
+                    # Route to the opts pool; prepend "--" to a non-empty word so
+                    # that "bu" can match "--build-sea".
+                    _FINSH_POOL_TMP=( "${_FINSH_PARSE_OPTS[@]}" )
+                    [[ -n "$_word" ]] && _FINSH_WORD_TMP="--${_word}"
+                fi
             fi
         fi
     fi
@@ -916,12 +1129,7 @@ _finsh_collect_subcmd_pool() {
         if [[ -n "${_FINSH_HELP_CACHE[$_man_cache_key]+x}" ]]; then
             _man_out="${_FINSH_HELP_CACHE[$_man_cache_key]}"
         else
-            # Timeout: prevent slow man lookups from freezing the shell.
-            if (( ${+commands[timeout]} )); then
-                _man_out="$(command timeout 3 man -P cat "$_cmd" 2>/dev/null | col -bx)"
-            else
-                _man_out="$(command perl -e 'alarm 3; exec @ARGV' man -P cat "$_cmd" 2>/dev/null | col -bx)"
-            fi
+            _man_out="$(_finsh_run_with_timeout 3 man -P cat "$_cmd" 2>/dev/null | col -bx)"
             _FINSH_HELP_CACHE[$_man_cache_key]="$_man_out"
         fi
         if [[ -n "$_man_out" ]]; then
@@ -975,20 +1183,13 @@ _finsh_complete() {
         && (( $#_FINSH_CANDS && _cycle_matches )); then
         _FINSH_IDX=$(( (_FINSH_IDX % $#_FINSH_CANDS) + 1 ))
         LBUFFER="${_FINSH_PFX}${_FINSH_CANDS[$_FINSH_IDX]}"
+        RBUFFER="$_FINSH_RBUF"
         _finsh_apply_path_suffix "${_FINSH_CANDS[$_FINSH_IDX]}" || _finsh_show_candidates
         return
     fi
 
     # ── New completion round: reset all state ─────────────────────────────────
-    _FINSH_SHOW_MODE=0
-    _FINSH_SHOW_POOL=()
-    _FINSH_SHOW_WORD_PFX=""
-    _FINSH_CANDS=()
-    _FINSH_IDX=0
-    _FINSH_PFX=""
-    _FINSH_RBUF=""
-    _FINSH_CANDS_PATH=0
-    _FINSH_PATH_DIR=""
+    _finsh_reset_state
 
     # A history autosuggestion still occupies POSTDISPLAY when Tab is pressed. A
     # long suggestion can wrap the command-line row; clearing it without a redraw
@@ -997,7 +1198,7 @@ _finsh_complete() {
     # layout (Bug 30).
     if [[ -n "$POSTDISPLAY" ]]; then
         POSTDISPLAY=""
-        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+        _finsh_clear_sug_highlight
         zle reset-prompt
     fi
 
@@ -1020,12 +1221,14 @@ _finsh_complete() {
         word=""; prefix="$lbuf"
     else
         local words=(${(z)lbuf})
-        word="${words[-1]:-''}"
+        word="${words[-1]-}"
         prefix="${lbuf[1,-${#word}-1]}"   # index-based: avoids glob matching (~ and other metacharacters)
     fi
 
     # ── Environment variable completion ($VAR, ${VAR) ──────────────────────────
-    if [[ "$word" == \$* ]]; then
+    # Only match bare $VAR / ${VAR without '/'; paths like $HOME/dev/... fall through
+    # (or remain unexpanded if native completion handles them).
+    if [[ "$word" == \$* && "$word" != */* ]]; then
         local _var_prefix_char="\$"
         local _var_word="${word#\$}"
         _var_word="${_var_word#\{}"   # strip ${ opening
@@ -1042,21 +1245,7 @@ _finsh_complete() {
         else
             return
         fi
-        if (( $#_var_show == 1 )); then
-            LBUFFER="${prefix}${_var_prefix_char}${_var_show[1]}"
-            RBUFFER="$_FINSH_RBUF"
-            zle reset-prompt
-            return
-        fi
-        _FINSH_TOTAL=$#_var_show
-        (( _FINSH_MAX_CANDS > 0 && $#_var_show > _FINSH_MAX_CANDS )) && _var_show=( "${(@)_var_show[1,$_FINSH_MAX_CANDS]}" )
-        _FINSH_CANDS=( "${_var_show[@]}" )
-        _FINSH_PFX="${prefix}${_var_prefix_char}"
-        _FINSH_IDX=0
-        _FINSH_SHOW_MODE=1
-        _FINSH_SHOW_POOL=( "${_var_pool[@]}" )
-        _FINSH_SHOW_WORD_PFX=""
-        _finsh_show_candidates
+        _finsh_present_candidates "${prefix}${_var_prefix_char}" 0 "" "" _var_show _var_pool
         return
     fi
 
@@ -1088,17 +1277,19 @@ _finsh_complete() {
     # No resolved command means the current word is still the command name.  This
     # also handles "env FOO=bar gi<Tab>" and operators ending a shell segment.
     _finsh_resolve_segment "$prefix"
-    local _is_arg=1
+    local _is_arg=1 _is_jump=0
     [[ -z "$_FINSH_SEG_CMD" ]] && _is_arg=0
+    (( _is_arg && ${_FINSH_JUMP_CMDS[(I)$_FINSH_SEG_CMD]} )) && _is_jump=1
 
     # Argument position with empty word: list current directory files
-    # (e.g. "ls <tab>" shows files; "git <tab>" shows files; type a letter for subcommands)
-    if (( _is_arg )) && (( ${#word} < 1 )); then
+    # (e.g. "ls <tab>" shows files; "git <tab>" shows files; type a letter for subcommands).
+    # Jump commands (j <tab>) skip curdir so they list directory history instead.
+    if (( _is_arg && ! _is_jump )) && (( ${#word} < 1 )); then
         _finsh_try_curdir "" "$prefix" && return
     fi
 
-    # Command name completion: don't trigger on fewer than 1 character
-    (( ${#word} >= 1 )) || return
+    # Command name completion (and non-jump commands): don't trigger on < 1 char
+    (( _is_jump || ${#word} >= 1 )) || return
 
     local -a pool=()
     local _registered=0
@@ -1129,6 +1320,9 @@ _finsh_complete() {
     pool=( ${(u)pool} )   # deduplicate
 
     if (( $#pool == 0 )); then
+        # Jump commands already displayed a "no directory history" message if empty;
+        # do not overwrite it with curdir or native completion.
+        (( _is_jump )) && return
         # Argument position with non-flag word: try current directory files
         if (( _is_arg )) && [[ "$raw_word" != -* ]]; then
             _finsh_try_curdir "$raw_word" "$prefix" && return
@@ -1149,8 +1343,8 @@ _finsh_complete() {
     if (( $#_FINSH_FILTERED )); then
         show=("${_FINSH_FILTERED[@]}")
     elif [[ -z "$word" ]]; then
-        show=("${pool[@]}")   # show everything when word is empty (e.g. command list)
-    elif (( _is_arg )) && [[ "$raw_word" != -* ]]; then
+        show=("${pool[@]}")   # show everything when word is empty (e.g. j <tab>)
+    elif (( _is_arg && ! _is_jump )) && [[ "$raw_word" != -* ]]; then
         # Subcommand/option match failed; try current directory files
         # (e.g. "ls .<tab>" → list dotfiles)
         _finsh_try_curdir "$raw_word" "$prefix" && return
@@ -1159,26 +1353,7 @@ _finsh_complete() {
         return   # input present but no match — exit silently, let the user keep typing
     fi
 
-    # Unique candidate: fill it directly without showing a list
-    if (( $#show == 1 )); then
-        LBUFFER="${prefix}${show[1]}"
-        RBUFFER="$_FINSH_RBUF"
-        zle reset-prompt
-        return
-    fi
-
-    # ── Enter show mode: display candidate list without filling anything ──────
-    # The user can continue typing to live-filter; Tab again fills the first
-    # candidate and enters cycle mode.
-    _FINSH_TOTAL=$#show
-    (( _FINSH_MAX_CANDS > 0 && $#show > _FINSH_MAX_CANDS )) && show=( "${(@)show[1,$_FINSH_MAX_CANDS]}" )
-    _FINSH_CANDS=( "${show[@]}" )
-    _FINSH_PFX="$prefix"
-    _FINSH_IDX=0
-    _FINSH_SHOW_MODE=1
-    _FINSH_SHOW_POOL=( "${pool[@]}" )   # save deduplicated full candidate pool
-    # LBUFFER is left unchanged
-    _finsh_show_candidates
+    _finsh_present_candidates "$prefix" 0 "" "$_FINSH_SHOW_WORD_PFX" show pool
 }
 
 # ── History autosuggestion ────────────────────────────────────────────────────
@@ -1186,6 +1361,7 @@ _finsh_complete() {
 # that starts with needle and is longer than needle.
 # Result is written to global _FINSH_SUGGESTION (avoids subshell overhead).
 _finsh_search_history() {
+    emulate -L zsh
     local needle="$1"
     _FINSH_SUGGESTION=""
     [[ -z "$needle" ]] && return
@@ -1216,7 +1392,7 @@ _finsh_search_history() {
 _finsh_update_suggestion() {
     emulate -L zsh
     # Clear old autosuggestion highlights owned by this plugin.
-    region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+    _finsh_clear_sug_highlight
 
     if (( $#_FINSH_CANDS )) || (( CURSOR != ${#BUFFER} )); then
         POSTDISPLAY=""
@@ -1232,7 +1408,7 @@ _finsh_update_suggestion() {
     POSTDISPLAY="$_FINSH_SUGGESTION"
     if [[ -n "$_FINSH_SUGGESTION" ]]; then
         local p=${#BUFFER}
-        region_highlight+=( "${p} $((p + ${#_FINSH_SUGGESTION})) fg=8 memo=finsh-sug" )
+        region_highlight+=( "${p} $((p + ${#_FINSH_SUGGESTION})) ${_FINSH_SUGGEST_STYLE} memo=finsh-sug" )
     fi
 }
 
@@ -1243,16 +1419,15 @@ _finsh_autosuggest_accept() {
     if [[ -n "$_FINSH_SUGGESTION" && "$POSTDISPLAY" == "$_FINSH_SUGGESTION" ]]; then
         LBUFFER="${LBUFFER}${POSTDISPLAY}"
         POSTDISPLAY=""
-        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+        _finsh_clear_sug_highlight
         _FINSH_SUGGESTION=""
         _FINSH_SUGGESTION_NEEDLE="$LBUFFER"
     else
         zle forward-char
     fi
 }
-zle -N _finsh_autosuggest_accept
 
-# Ctrl+Right / Alt+Right: accept just the next word of the suggestion.
+# Ctrl+Right / Option+Right / Alt+F: accept just the next word of the suggestion.
 # Mimics Fish's partial-word acceptance.
 _finsh_autosuggest_accept_word() {
     emulate -L zsh
@@ -1268,22 +1443,21 @@ _finsh_autosuggest_accept_word() {
         LBUFFER="${LBUFFER}${accepted}"
         POSTDISPLAY="${rest:${#accepted}}"
         if [[ -z "$POSTDISPLAY" ]]; then
-            region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+            _finsh_clear_sug_highlight
             _FINSH_SUGGESTION=""
             _FINSH_SUGGESTION_NEEDLE="$LBUFFER"
         else
             _FINSH_SUGGESTION="$POSTDISPLAY"
             _FINSH_SUGGESTION_NEEDLE="$LBUFFER"
             # Update region_highlight for the new POSTDISPLAY range
-            region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+            _finsh_clear_sug_highlight
             local p=${#BUFFER}
-            region_highlight+=( "${p} $((p + ${#POSTDISPLAY})) fg=8 memo=finsh-sug" )
+            region_highlight+=( "${p} $((p + ${#POSTDISPLAY})) ${_FINSH_SUGGEST_STYLE} memo=finsh-sug" )
         fi
     else
         zle forward-word
     fi
 }
-zle -N _finsh_autosuggest_accept_word
 
 # ── Wrap accept-line: clear suggestion before final render ────────────────────
 # zle-line-finish fires after ZLE has finished the final render, so clearing
@@ -1308,25 +1482,24 @@ zle -N _finsh_autosuggest_accept_word
 # plugin's wrapper and break the chain.
 # Guard: only capture the real accept-line once; re-sourcing would otherwise
 # make _finsh_orig_accept_line point back to _finsh_accept_line → infinite loop.
-(( ${+widgets[_finsh_orig_accept_line]} )) || zle -A accept-line _finsh_orig_accept_line
 _finsh_accept_line() {
     emulate -L zsh
+    _finsh_reset_state
     POSTDISPLAY=""
-    region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+    _finsh_clear_sug_highlight
     _FINSH_SUGGESTION=""
     _FINSH_SUGGESTION_NEEDLE="$LBUFFER"   # lock needle to prevent pre-redraw from re-searching history
     _FINSH_HIST_EVENT=-1                   # force refresh even when history is already at HISTSIZE
     zle _finsh_orig_accept_line
 }
-zle -N accept-line _finsh_accept_line
 
 # ── Show-mode exit helper ─────────────────────────────────────────────────────
 # Resets all show-mode state and clears the candidate menu.
 # Called from _finsh_pre_redraw in three exit paths: backspace into prefix
 # region, word too short, and no filter match.
 _finsh_exit_show_mode() {
-    _FINSH_SHOW_MODE=0; _FINSH_SHOW_POOL=(); _FINSH_SHOW_WORD_PFX=""
-    _FINSH_CANDS=(); _FINSH_IDX=0; _FINSH_PFX=""; _FINSH_CANDS_PATH=0; _FINSH_PATH_DIR=""
+    emulate -L zsh
+    _finsh_reset_state
     POSTDISPLAY=""
     zle -M -- ""
     _finsh_update_suggestion
@@ -1340,11 +1513,10 @@ _finsh_pre_redraw() {
     emulate -L zsh
     if [[ "$LASTWIDGET" == "_finsh_complete" || "$LASTWIDGET" == "_finsh_suffix" ]]; then
         # _finsh_suffix is nested inside _finsh_complete but becomes LASTWIDGET.
-        # Preserve cycle state in both cases. Clear a history suggestion in
-        # pre-redraw rather than before zle -M; changing display rows too early
-        # can overwrite multiline prompts.
+        # Preserve cycle state in both cases. Keep POSTDISPLAY empty while cycling
+        # (any lingering autosuggestion was already cleared + reset-prompt on Tab).
         POSTDISPLAY=""
-        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+        _finsh_clear_sug_highlight
         return
     fi
 
@@ -1365,6 +1537,10 @@ _finsh_pre_redraw() {
             _finsh_exit_show_mode
             return
         fi
+
+        # Path pool stores raw unquoted filenames, whereas LBUFFER has lexical
+        # quoting (e.g. `my\ dir`). Unquote before filtering.
+        (( _FINSH_CANDS_PATH )) && _sm_cur_word="${(Q)_sm_cur_word}"
 
         # Apply the "--" prefix for opts-only tools (so "bu" can match "--build")
         local _sm_filter_word="${_FINSH_SHOW_WORD_PFX}${_sm_cur_word}"
@@ -1393,53 +1569,49 @@ _finsh_pre_redraw() {
         fi
         _FINSH_IDX=0
         POSTDISPLAY=""
-        region_highlight=( ${region_highlight:#*memo=finsh-sug} )
+        _finsh_clear_sug_highlight
         _finsh_show_candidates
         return
     fi
 
     if (( $#_FINSH_CANDS )); then
-        _FINSH_SHOW_MODE=0; _FINSH_SHOW_POOL=(); _FINSH_SHOW_WORD_PFX=""
-        _FINSH_CANDS=()
-        _FINSH_IDX=0
-        _FINSH_PFX=""
-        _FINSH_CANDS_PATH=0
-        _FINSH_PATH_DIR=""
+        _finsh_reset_state
         POSTDISPLAY=""
         zle -M -- ""
     fi
     _finsh_update_suggestion
 }
-autoload -Uz add-zle-hook-widget
-add-zle-hook-widget zle-line-pre-redraw _finsh_pre_redraw
 
 # ── Directory history hook ────────────────────────────────────────────────────
 # Prepend the full path of the new directory to _FINSH_DIR_HIST on every `cd`.
-# Deduplicates (most-recently-visited first); capped at 500 entries; persisted to file.
+# Deduplicates (most-recently-visited first); capped at 500 entries; persisted atomically.
 _finsh_chpwd() {
     emulate -L zsh
     [[ "$PWD" == "/" ]] && return
     _FINSH_DIR_HIST=( "$PWD" ${_FINSH_DIR_HIST:#$PWD} )
     (( $#_FINSH_DIR_HIST > 500 )) && _FINSH_DIR_HIST=( "${_FINSH_DIR_HIST[1,500]}" )
-    print -l "${_FINSH_DIR_HIST[@]}" >| "$_FINSH_DIR_HIST_FILE"
+    [[ -d "${_FINSH_DIR_HIST_FILE:h}" ]] || mkdir -p "${_FINSH_DIR_HIST_FILE:h}" 2>/dev/null
+    local _tmp_hist="${_FINSH_DIR_HIST_FILE}.tmp.$$"
+    print -rl -- "${_FINSH_DIR_HIST[@]}" >| "$_tmp_hist" 2>/dev/null && \
+        command mv -f "$_tmp_hist" "$_FINSH_DIR_HIST_FILE" 2>/dev/null
 }
-autoload -Uz add-zsh-hook
-[[ -d "${_FINSH_DIR_HIST_FILE:h}" ]] || mkdir -p "${_FINSH_DIR_HIST_FILE:h}"
-add-zsh-hook chpwd _finsh_chpwd
 
 # ── Directory jump implementation ─────────────────────────────────────────────
 # Called by every command listed in _FINSH_JUMP_CMDS (default: j).
 # Usage: <cmd> [term]
 #   no args  → cd ~
 #   term     → resolution order:
-#               1. completion candidate "component  [/full/path]" → cd to path
+#               1. completion candidate "component → /full/path" → cd to path
 #               2. direct path (absolute or ~-prefixed)
 #               3. exact component match at any path level, deepest first
 #                  (j finsh → /Users/edh/dev/shell/finsh)
 #                  (j shell → /Users/edh/dev/shell)
-#               4. substring match on full path (fallback)
+#               4. substring match on full path (fallback, skips missing dirs)
 #              Most-recently-visited wins when multiple paths match.
 _finsh_jump() {
+    emulate -L zsh
+    local _jname="j"
+    [[ -n "${funcstack[2]-}" ]] && (( ${_FINSH_JUMP_CMDS[(I)${funcstack[2]}]} )) && _jname="${funcstack[2]}"
     if (( $# == 0 )); then
         cd ~
         return
@@ -1454,13 +1626,15 @@ _finsh_jump() {
     done
     if (( _arrow_idx > 0 && _arrow_idx < $# )); then
         local _d3="${(j: :)@[$_arrow_idx+1,-1]}"
-        _d3="${_d3/#\~/$HOME}"
-        [[ -d "$_d3" ]] && { cd "$_d3"; return; }
+        _finsh_expand_tilde "$_d3"
+        _d3="$_FINSH_TILDE_TMP"
+        [[ -d "$_d3" ]] && { cd -- "$_d3"; return; }
     fi
     # Direct path (absolute or ~-prefixed)
-    local _qexp="${_q/#\~/$HOME}"
+    _finsh_expand_tilde "$_q"
+    local _qexp="$_FINSH_TILDE_TMP"
     if [[ -d "$_qexp" ]]; then
-        cd "$_qexp"
+        cd -- "$_qexp"
         return
     fi
     # Exact component match at any depth (deepest component wins within a path;
@@ -1472,32 +1646,47 @@ _finsh_jump() {
         for (( _i = ${#_parts}; _i >= 1; _i-- )); do
             if [[ "${_parts[$_i]}" == "$_q" ]]; then
                 _target="/${(j:/:)_parts[1,$_i]}"
-                [[ -d "$_target" ]] && { cd "$_target"; return; }
+                [[ -d "$_target" ]] && { cd -- "$_target"; return; }
                 break
             fi
         done
     done
     # Substring match on full path
     for _d in "${_FINSH_DIR_HIST[@]}"; do
-        [[ "$_d" == *"$_q"* ]] && { cd "$_d"; return; }
+        [[ "$_d" == *"$_q"* && -d "$_d" ]] && { cd -- "$_d"; return; }
     done
-    print -u2 "j: no match for '$_q'"
+    print -u2 "${_jname}: no match for '$_q'"
     return 1
 }
 
-# Register one shell function per configured jump command name.
-local _finsh_jcmd
-for _finsh_jcmd in "${_FINSH_JUMP_CMDS[@]}"; do
-    functions[$_finsh_jcmd]='_finsh_jump "$@"'
-done
-unset _finsh_jcmd
+# ── Runtime registrations (skipped when _FINSH_LIB_ONLY=1) ────────────────────
+if [[ -z "${_FINSH_LIB_ONLY-}" ]]; then
+    # Register one shell function per configured jump command name.
+    () {
+        local _finsh_jcmd
+        for _finsh_jcmd in "${_FINSH_JUMP_CMDS[@]}"; do
+            functions[$_finsh_jcmd]='_finsh_jump "$@"'
+        done
+    }
 
-zle -C _finsh_suffix complete-word _finsh_apply_suffix
-zle -N _finsh_complete
-bindkey '^I'   _finsh_complete   # Tab
-bindkey '^[[Z' complete-word       # Shift+Tab — keep native completion
-bindkey '^[[C' _finsh_autosuggest_accept   # Right arrow (most terminals)
-bindkey '^[OC' _finsh_autosuggest_accept   # Right arrow (some terminals)
-bindkey '^F'   _finsh_autosuggest_accept   # Ctrl+F (emacs forward-char, semantically equivalent)
-bindkey '^[[1;5C' _finsh_autosuggest_accept_word  # Ctrl+Right (xterm/most terminals)
-bindkey '^[f'     _finsh_autosuggest_accept_word  # Alt+F (emacs forward-word)
+    autoload -Uz add-zle-hook-widget add-zsh-hook
+    [[ -d "${_FINSH_DIR_HIST_FILE:h}" ]] || mkdir -p "${_FINSH_DIR_HIST_FILE:h}" 2>/dev/null
+    add-zle-hook-widget zle-line-pre-redraw _finsh_pre_redraw
+    add-zsh-hook chpwd _finsh_chpwd
+
+    (( ${+widgets[_finsh_orig_accept_line]} )) || zle -A accept-line _finsh_orig_accept_line
+    zle -N accept-line _finsh_accept_line
+    zle -N _finsh_autosuggest_accept
+    zle -N _finsh_autosuggest_accept_word
+    zle -C _finsh_suffix complete-word _finsh_apply_suffix
+    zle -N _finsh_complete
+
+    bindkey '^I'   _finsh_complete   # Tab
+    bindkey '^[[Z' complete-word       # Shift+Tab — keep native completion
+    bindkey '^[[C' _finsh_autosuggest_accept   # Right arrow (most terminals)
+    bindkey '^[OC' _finsh_autosuggest_accept   # Right arrow (some terminals)
+    bindkey '^F'   _finsh_autosuggest_accept   # Ctrl+F (emacs forward-char, semantically equivalent)
+    bindkey '^[[1;5C' _finsh_autosuggest_accept_word  # Ctrl+Right (xterm/most terminals)
+    bindkey '^[[1;3C' _finsh_autosuggest_accept_word  # Option+Right (macOS/iTerm2/Terminal.app)
+    bindkey '^[f'     _finsh_autosuggest_accept_word  # Alt+F (emacs forward-word)
+fi

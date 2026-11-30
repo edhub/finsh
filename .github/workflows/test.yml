@@ -1,0 +1,25 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install zsh (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y zsh
+      - name: Syntax check
+        run: zsh -n finsh.plugin.zsh tests/test-help-parser.zsh
+      - name: Run test suite
+        run: zsh tests/test-help-parser.zsh
+      - name: Verify interactive sourcing
+        run: zsh -i -c 'source ./finsh.plugin.zsh && source ./finsh.plugin.zsh && print "ok"'

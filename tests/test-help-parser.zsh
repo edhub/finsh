@@ -11,24 +11,13 @@ emulate -L zsh
 setopt extendedglob
 
 # ── Load functions under test ─────────────────────────────────────────────────
-# Source only the functions under test. Top-level function braces are at
-# column one, so extraction is unaffected by braces in comments or strings.
+# Load the plugin in library-only mode (skips compinit, widget/hook bindings,
+# and reading user dir_hist from disk).
 _SCRIPT_DIR="${0:A:h}/.."
-typeset -ga _FINSH_PARSE_SUBCMDS _FINSH_PARSE_OPTS _FINSH_FILTERED
-typeset -ga _FINSH_CANDS _FINSH_SHOW_POOL _FINSH_SEG_TOKENS _FINSH_POOL_TMP
-typeset -ga _FINSH_JUMP_CMDS=(j) _FINSH_DIR_HIST _FINSH_POOL
+_FINSH_LIB_ONLY=1
+source "$_SCRIPT_DIR/finsh.plugin.zsh"
 typeset -ga region_highlight zle_highlight
-typeset -gi _FINSH_MAX_CANDS=20 _FINSH_SHOW_MODE=0 _FINSH_IDX=0
-typeset -gi _FINSH_CANDS_PATH=0 _FINSH_TOTAL=0 _FINSH_SEG_START=1
-typeset -gi _FINSH_REG_TMP=0 _FINSH_HIST_EVENT=-1
-typeset -g  _FINSH_RE_ESCAPED _FINSH_PFX _FINSH_RBUF _FINSH_SHOW_WORD_PFX _FINSH_PATH_DIR _FINSH_SUFFIX_WORD _FINSH_DISPLAY_TMP
-typeset -g  _FINSH_SEG_CMD _FINSH_WORD_TMP _FINSH_SUGGESTION _FINSH_SUGGESTION_NEEDLE
-typeset -g  _FINSH_DIR_HINT_STYLE=fg=250 _FINSH_NATIVE_SUFFIX_STYLE_OWNED=""
-typeset -gA _FINSH_HELP_CACHE _comps
-source <(awk '
-    /^(_finsh_enable_native_suffix_highlight|_finsh_re_escape|_finsh_parse_comma_list|_finsh_parse_help|_finsh_filter|_finsh_parse_man|_finsh_path_candidate_is_dir|_finsh_apply_suffix|_finsh_apply_path_suffix|_finsh_clip_display|_finsh_show_candidates|_finsh_try_path|_finsh_try_curdir|_finsh_resolve_segment|_finsh_collect_subcmd_pool|_finsh_complete|_finsh_autosuggest_accept|_finsh_autosuggest_accept_word|_finsh_accept_line|_finsh_pre_redraw)\(\)/ { in_fn=1 }
-    in_fn { print; if (/^}$/) in_fn=0 }
-' "$_SCRIPT_DIR/finsh.plugin.zsh")
+typeset -gA _comps
 
 # ── Assertion helpers ─────────────────────────────────────────────────────────
 typeset -gi _PASS=0 _FAIL=0
@@ -38,11 +27,11 @@ _assert_contains() {
     local item="${@[-2]}" msg="${@[-1]}"
     if (( ${arr[(I)${(b)item}]} )); then
         (( _PASS++ ))
-        print -P "%F{green}  PASS%f  $msg  →  '$item' ∈ results"
+        print -Pr "%F{green}  PASS%f  $msg  →  '$item' ∈ results"
     else
         (( _FAIL++ ))
-        print -P "%F{red}  FAIL%f  $msg"
-        print    "        expected '${item}' in: ${arr[*]}"
+        print -Pr "%F{red}  FAIL%f  $msg"
+        print -r  "        expected '${item}' in: ${arr[*]}"
     fi
 }
 
@@ -51,11 +40,11 @@ _assert_not_contains() {
     local item="${@[-2]}" msg="${@[-1]}"
     if (( ! ${arr[(I)${(b)item}]} )); then
         (( _PASS++ ))
-        print -P "%F{green}  PASS%f  $msg  →  '$item' ∉ results (correct)"
+        print -Pr "%F{green}  PASS%f  $msg  →  '$item' ∉ results (correct)"
     else
         (( _FAIL++ ))
-        print -P "%F{red}  FAIL%f  $msg"
-        print    "        '$item' should NOT be in: ${arr[*]}"
+        print -Pr "%F{red}  FAIL%f  $msg"
+        print -r  "        '$item' should NOT be in: ${arr[*]}"
     fi
 }
 
@@ -64,11 +53,11 @@ _assert_empty() {
     local msg="${@[-1]}"
     if (( $#arr == 0 )); then
         (( _PASS++ ))
-        print -P "%F{green}  PASS%f  $msg  →  empty (correct)"
+        print -Pr "%F{green}  PASS%f  $msg  →  empty (correct)"
     else
         (( _FAIL++ ))
-        print -P "%F{red}  FAIL%f  $msg"
-        print    "        expected empty, got: ${arr[*]}"
+        print -Pr "%F{red}  FAIL%f  $msg"
+        print -r  "        expected empty, got: ${arr[*]}"
     fi
 }
 
@@ -76,12 +65,12 @@ _assert_equal() {
     local actual="$1" expected="$2" msg="$3"
     if [[ "$actual" == "$expected" ]]; then
         (( _PASS++ ))
-        print -P "%F{green}  PASS%f  $msg  →  '$actual'"
+        print -Pr "%F{green}  PASS%f  $msg  →  '$actual'"
     else
         (( _FAIL++ ))
-        print -P "%F{red}  FAIL%f  $msg"
-        print    "        expected: '$expected'"
-        print    "        actual:   '$actual'"
+        print -Pr "%F{red}  FAIL%f  $msg"
+        print -r  "        expected: '$expected'"
+        print -r  "        actual:   '$actual'"
     fi
 }
 
@@ -800,6 +789,13 @@ _finsh_filter "cl" "${_p2a[@]}"
 _assert_contains     "${_FINSH_FILTERED[@]}" "cp-claude"  "Pass2a: cl (first letter c) substring → cp-claude"
 _assert_not_contains "${_FINSH_FILTERED[@]}" "pi-claude"  "Pass2a: pi-claude starts with p ≠ c, pre-filtered out"
 
+print "\n── _finsh_filter: Pass 2a (non-prefix substring, same first letter)"
+local -a _p2a_real=("papillon" "pi-claude" "apple")
+_finsh_filter "pi" "${_p2a_real[@]}"
+_assert_contains     "${_FINSH_FILTERED[@]}" "pi-claude"  "Pass2a: pi → pi-claude (Pass 1 wins when prefix exists)"
+_finsh_filter "pi" "papillon" "apple"
+_assert_contains     "${_FINSH_FILTERED[@]}" "papillon"   "Pass2a: pi → papillon (substring after p)"
+
 print "\n── _finsh_filter: Pass 2b (head-anchored subsequence)"
 local -a _p2b=("pi-claude" "pi-cat" "python" "pi-clude")
 _finsh_filter "piclaud" "${_p2b[@]}"
@@ -807,11 +803,11 @@ _assert_contains     "${_FINSH_FILTERED[@]}" "pi-claude"  "Pass2b: piclaud → p
 _assert_not_contains "${_FINSH_FILTERED[@]}" "pi-cat"     "Pass2b: piclaud does not match pi-cat (no 'laud')"
 _assert_not_contains "${_FINSH_FILTERED[@]}" "python"     "Pass2b: piclaud does not match python"
 
-print "\n── _finsh_filter: Pass 2c (pure subsequence)"
+print "\n── _finsh_filter: Pass 2b (head-anchored subsequence with gaps)"
 local -a _p2c=("pi-claude" "python" "perlclude")
 _finsh_filter "pclaud" "${_p2c[@]}"
-_assert_contains     "${_FINSH_FILTERED[@]}" "pi-claude"  "Pass2c: pclaud → pi-claude (*p*c*l*a*u*d*)"
-_assert_not_contains "${_FINSH_FILTERED[@]}" "python"     "Pass2c: pclaud does not match python (no 'claud')"
+_assert_contains     "${_FINSH_FILTERED[@]}" "pi-claude"  "Pass2b: pclaud → pi-claude (p*c*l*a*u*d*)"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "python"     "Pass2b: pclaud does not match python (no 'claud')"
 
 print "\n── _finsh_filter: first-letter pre-filter"
 local -a _p_pre=("python" "pi-claude" "apply" "pep")
@@ -1198,6 +1194,299 @@ unfunction zle
 
 command rm -rf "$_tmp_root"
 unset FINSH_ARG_LOG
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Additional unit & regression tests for review fixes
+# ─────────────────────────────────────────────────────────────────────────────
+local _saved_pwd="$PWD"
+local _tmp_base="${TMPDIR:-/tmp}"
+_tmp_base="${_tmp_base%/}"
+local _tmp_extra="${_tmp_base}/finsh-extra-$$"
+command rm -rf "$_tmp_extra"
+command mkdir -p "$_tmp_extra/sub dir" "$_tmp_extra/other"
+: > "$_tmp_extra/plain.txt"
+
+print "\n── _finsh_filter: leading glob metacharacters"
+local -a _p_lead=("[id].tsx" "*star.txt" "?query.txt" "\\escaped" "(group)" "normal.txt")
+_finsh_filter "[" "${_p_lead[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "[id].tsx" "leading '[' matches [id].tsx"
+_finsh_filter "*" "${_p_lead[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "*star.txt" "leading '*' matches *star.txt"
+_assert_not_contains "${_FINSH_FILTERED[@]}" "normal.txt" "leading '*' does not glob-match normal.txt"
+_finsh_filter "?" "${_p_lead[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "?query.txt" "leading '?' matches ?query.txt"
+_finsh_filter "\\" "${_p_lead[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "\\escaped" "leading '\\' matches \\escaped"
+_finsh_filter "(" "${_p_lead[@]}"
+_assert_contains "${_FINSH_FILTERED[@]}" "(group)" "leading '(' matches (group)"
+
+print "\n── _finsh_re_escape"
+_finsh_re_escape 'a.b+c*(d)?[e]{f}|^g$h\i'
+local _re_target='a.b+c*(d)?[e]{f}|^g$h\i'
+local _re_false='axb+c*(d)?[e]{f}|^g$h\i'
+[[ "$_re_target" =~ "^${_FINSH_RE_ESCAPED}$" ]]
+_assert_equal "$?" "0" "re_escape: literal string with all ERE metachars matches itself"
+[[ "$_re_false" =~ "^${_FINSH_RE_ESCAPED}$" ]]
+_assert_equal "$?" "1" "re_escape: '.' does not match 'x'"
+
+print "\n── _finsh_parse_help: uppercase subcommands vs wrapped prose"
+_finsh_parse_help 'Commands:
+  S3       Amazon S3
+  EC2      Amazon EC2
+  Lambda   AWS Lambda
+  This is wrapped prose in uppercase' "aws"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "S3"     "uppercase subcmd: S3 kept"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "EC2"    "uppercase subcmd: EC2 kept"
+_assert_contains     "${_FINSH_PARSE_SUBCMDS[@]}" "Lambda" "uppercase subcmd: Lambda kept"
+_assert_not_contains "${_FINSH_PARSE_SUBCMDS[@]}" "This"   "uppercase prose: 'This' rejected"
+
+print "\n── _finsh_compadd_hook"
+_FINSH_POOL=()
+() {
+    local -a arr1=(one two) arr2=(three) i=(caller_i)
+    local -A myhash=(k1 v1 k2 v2)
+    function compadd() { _finsh_compadd_hook "$@"; }
+    compadd -Qa -M 'r:|=' -- arr1 arr2
+    compadd -a i
+    compadd -k myhash
+    compadd -S/ -qS= inline_val
+    compadd -qS "=" sep_val
+    compadd -qO ignored_arr never_added
+    unfunction compadd
+}
+_assert_contains     "${_FINSH_POOL[@]}" "one"        "compadd -Qa -- arr1: one"
+_assert_contains     "${_FINSH_POOL[@]}" "two"        "compadd -Qa -- arr1: two"
+_assert_contains     "${_FINSH_POOL[@]}" "three"      "compadd -Qa -- arr1 arr2: three"
+_assert_contains     "${_FINSH_POOL[@]}" "caller_i"   "compadd -a i: dynamic scope safe"
+_assert_contains     "${_FINSH_POOL[@]}" "k1"         "compadd -k: k1 split as element"
+_assert_contains     "${_FINSH_POOL[@]}" "k2"         "compadd -k: k2 split as element"
+_assert_not_contains "${_FINSH_POOL[@]}" "k1 k2"      "compadd -k: hash keys not joined"
+_assert_contains     "${_FINSH_POOL[@]}" "inline_val" "compadd -S/ -qS=: inline_val not eaten"
+_assert_contains     "${_FINSH_POOL[@]}" "sep_val"    "compadd -qS =: sep_val not eaten"
+_assert_not_contains "${_FINSH_POOL[@]}" "never_added" "compadd -qO: skipped"
+
+print "\n── --help safety (block destructive cmds and interpreter args)"
+_finsh_help_safe_cmd "rm"; _assert_equal "$?" "1" "help_safe: rm is blocked (1)"
+_finsh_help_safe_cmd "mkdir"; _assert_equal "$?" "1" "help_safe: mkdir is blocked (1)"
+_finsh_help_safe_cmd "ssh"; _assert_equal "$?" "1" "help_safe: ssh is blocked (1)"
+_finsh_help_safe_cmd "python3"; _assert_equal "$?" "2" "help_safe: python3 is interpreter (2)"
+_finsh_help_safe_cmd "node"; _assert_equal "$?" "2" "help_safe: node is interpreter (2)"
+_finsh_help_safe_cmd "cargo"; _assert_equal "$?" "0" "help_safe: cargo is safe (0)"
+
+local _victim="$_tmp_extra/victim.txt"
+: > "$_victim"
+_FINSH_HELP_CACHE=()
+_comps=()
+_finsh_collect_subcmd_pool "-" "rm $_victim "
+local _victim_exists=0
+[[ -f "$_victim" ]] && _victim_exists=1
+_assert_equal "$_victim_exists" "1" "help safety: rm <file> - does not delete file"
+
+local _marker="$_tmp_extra/executed"
+local _evil_script="$_tmp_extra/evil.sh"
+print -r -- "#!/bin/sh" "touch '$_marker'" > "$_evil_script"
+_FINSH_HELP_CACHE=()
+_finsh_collect_subcmd_pool "-" "sh $_evil_script "
+local _marker_exists=0
+[[ -f "$_marker" ]] && _marker_exists=1
+_assert_equal "$_marker_exists" "0" "help safety: sh <script> - does not execute script"
+
+print "\n── _finsh_resolve_segment (inline vars, wrapper flags, operators)"
+_finsh_resolve_segment 'RUSTC_WRAPPER="" cargo '
+_assert_equal "$_FINSH_SEG_CMD" "cargo" "inline env var: resolves cargo"
+_finsh_resolve_segment 'FOO=bar '
+_assert_equal "$_FINSH_SEG_CMD" "" "inline env var only: still at command position"
+_finsh_resolve_segment 'sudo -u root -E apt '
+_assert_equal "$_FINSH_SEG_CMD" "apt" "sudo flags: skips -u root -E to find apt"
+_finsh_resolve_segment 'env -i -u OLD FOO=1 git '
+_assert_equal "$_FINSH_SEG_CMD" "git" "env flags: skips -i -u OLD FOO=1 to find git"
+_finsh_resolve_segment 'nice -n 10 make '
+_assert_equal "$_FINSH_SEG_CMD" "make" "nice -n 10: resolves make"
+_finsh_resolve_segment 'cmd1 |& sudo time ls '
+_assert_equal "$_FINSH_SEG_CMD" "ls" "operator |& + wrappers: resolves ls"
+
+print "\n── _finsh_expand_tilde"
+_finsh_expand_tilde "~"
+_assert_equal "$_FINSH_TILDE_TMP" "$HOME" "expand_tilde: ~ -> HOME"
+_finsh_expand_tilde "~/dev"
+_assert_equal "$_FINSH_TILDE_TMP" "$HOME/dev" "expand_tilde: ~/dev -> HOME/dev"
+_finsh_expand_tilde "~otheruser/dev"
+_assert_equal "$_FINSH_TILDE_TMP" "~otheruser/dev" "expand_tilde: ~otheruser untouched"
+
+print "\n── \$VAR vs \$HOME/path routing"
+function zle() { _ZLE_CALL="$*"; [[ "$1" == "-M" ]] && _ZLE_MESSAGE="${@[-1]}"; return 0; }
+typeset -g FINSH_TEST_ENV_VAR_ALPHA="1" FINSH_TEST_ENV_VAR_BETA="2"
+POSTDISPLAY=""; region_highlight=(); RBUFFER=""; LASTWIDGET=""
+_FINSH_SHOW_MODE=0; _FINSH_CANDS=()
+LBUFFER='echo $FINSH_TEST_ENV_VAR_'
+BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_ZLE_MESSAGE=""
+_finsh_complete
+_assert_contains "${_FINSH_CANDS[@]}" "FINSH_TEST_ENV_VAR_ALPHA" "\$VAR: includes FINSH_TEST_ENV_VAR_ALPHA"
+_assert_contains "${_FINSH_CANDS[@]}" "FINSH_TEST_ENV_VAR_BETA" "\$VAR: includes FINSH_TEST_ENV_VAR_BETA"
+
+_FINSH_SHOW_MODE=0; _FINSH_CANDS=(); LASTWIDGET=""
+LBUFFER='echo ${FINSH_TEST_ENV_VAR_AL'
+BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_finsh_complete
+_assert_equal "$LBUFFER" 'echo ${FINSH_TEST_ENV_VAR_ALPHA' "\${VAR: fills unique variable keeping \${"
+
+# $HOME/path must NOT be routed to $VAR
+_FINSH_SHOW_MODE=0; _FINSH_CANDS=(); LASTWIDGET=""
+_ZLE_CALL=""
+LBUFFER='ls $HOME/definitely_nonexistent_finsh_dir/foo'
+BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_finsh_complete
+_assert_equal "$_ZLE_CALL" "complete-word" "\$HOME/path: routes to path branch, not \$VAR"
+unset FINSH_TEST_ENV_VAR_ALPHA FINSH_TEST_ENV_VAR_BETA
+
+print "\n── j completion, _finsh_jump, and _finsh_chpwd"
+builtin cd "$_tmp_extra"
+# Empty dir history with j <Tab> in non-empty directory must NOT show curdir files
+_FINSH_DIR_HIST=()
+_FINSH_SHOW_MODE=0; _FINSH_CANDS=(); LASTWIDGET=""
+_ZLE_MESSAGE=""
+LBUFFER="j "; RBUFFER=""; BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_finsh_complete
+_assert_equal "$_ZLE_MESSAGE" "j: no directory history" "j <Tab> empty hist: shows message, skips curdir"
+_assert_empty "${_FINSH_CANDS[@]}" "j <Tab> empty hist: leaves candidates empty"
+
+# Non-empty dir history with j <Tab> in non-empty directory lists history
+_FINSH_DIR_HIST=( "$_tmp_extra/sub dir" )
+_FINSH_SHOW_MODE=0; _FINSH_CANDS=(); LASTWIDGET=""
+LBUFFER="j "; RBUFFER=""; BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_finsh_complete
+_assert_contains "${_FINSH_CANDS[@]}" "sub dir → $_tmp_extra/sub dir" "j <Tab>: lists dir history in non-empty cwd"
+
+# $HOME prefix boundary check in j pool
+local _saved_home="$HOME"
+HOME="/tmp/u"
+_FINSH_DIR_HIST=( "/tmp/user/proj" "/tmp/u/docs" )
+_finsh_collect_subcmd_pool "" "j "
+_assert_not_contains "${_FINSH_POOL_TMP[@]}" "proj → ~ser/proj" "j pool: /tmp/user not mis-abbreviated for HOME=/tmp/u"
+_assert_contains     "${_FINSH_POOL_TMP[@]}" "docs → ~/docs"    "j pool: /tmp/u/docs abbreviated to ~/docs"
+HOME="$_saved_home"
+
+# _finsh_jump resolution modes & deleted dir skip
+_FINSH_DIR_HIST=( "$_tmp_extra/deleted_sub" "$_tmp_extra/sub dir" "$_tmp_extra/other" )
+_finsh_jump "sub dir" "→" "$_tmp_extra/sub" "dir"
+_assert_equal "${PWD:A}" "${${:-$_tmp_extra/sub dir}:A}" "_finsh_jump: arrow format with spaces"
+builtin cd "$_tmp_extra"
+_finsh_jump "$_tmp_extra/other"
+_assert_equal "${PWD:A}" "${${:-$_tmp_extra/other}:A}" "_finsh_jump: direct path"
+builtin cd "$_tmp_extra"
+_finsh_jump "sub dir"
+_assert_equal "${PWD:A}" "${${:-$_tmp_extra/sub dir}:A}" "_finsh_jump: exact component"
+builtin cd "$_tmp_extra"
+_finsh_jump "deleted" 2>/dev/null
+_assert_equal "$?" "1" "_finsh_jump: deleted dir in substring fallback returns 1"
+_FINSH_DIR_HIST=( "$_tmp_extra/deleted_sub" "$_tmp_extra/sub dir" )
+_finsh_jump "ub"
+_assert_equal "${PWD:A}" "${${:-$_tmp_extra/sub dir}:A}" "_finsh_jump: substring skips deleted dir"
+
+# _finsh_chpwd atomic persistence (including spaces & backslashes)
+local _saved_hist_file="$_FINSH_DIR_HIST_FILE"
+_FINSH_DIR_HIST_FILE="$_tmp_extra/data/dir_hist"
+_FINSH_DIR_HIST=()
+command mkdir -p "$_tmp_extra/bs\\dir"
+builtin cd "$_tmp_extra/bs\\dir"
+_finsh_chpwd
+builtin cd "$_tmp_extra/other"
+_finsh_chpwd
+builtin cd "$_tmp_extra/bs\\dir"
+_finsh_chpwd
+local -a _persisted=( ${(f)"$(<$_FINSH_DIR_HIST_FILE)"} )
+_assert_equal "${#_persisted}" "2" "_finsh_chpwd: deduplicates entries on disk"
+_assert_equal "${_persisted[1]}" "$PWD" "_finsh_chpwd: preserves backslash literally via print -rl"
+_FINSH_DIR_HIST_FILE="$_saved_hist_file"
+
+print "\n── history autosuggestion (search, accept, accept_word, accept-line)"
+fc -p /dev/null 100 100
+print -s "git status --short"
+print -s "git checkout main"
+print -s "echo trailing"
+_FINSH_HIST_SIZE=0; _FINSH_HIST_EVENT=-1
+_FINSH_SUGGEST_STYLE="fg=244"
+_FINSH_CANDS=(); _FINSH_SHOW_MODE=0
+LBUFFER="git "; RBUFFER=""; BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_FINSH_SUGGESTION=""; _FINSH_SUGGESTION_NEEDLE=""; region_highlight=()
+_finsh_update_suggestion
+_assert_equal "$POSTDISPLAY" "checkout main" "autosuggest: picks most recent match"
+_assert_contains "${region_highlight[@]}" "4 17 fg=244 memo=finsh-sug" "autosuggest: uses _FINSH_SUGGEST_STYLE"
+
+_finsh_autosuggest_accept_word
+_assert_equal "$LBUFFER" "git checkout" "autosuggest accept_word: accepts first word"
+_assert_equal "$POSTDISPLAY" " main" "autosuggest accept_word: keeps remaining tail"
+
+_finsh_autosuggest_accept_word
+_assert_equal "$LBUFFER" "git checkout main" "autosuggest accept_word: accepts final word"
+_assert_equal "$POSTDISPLAY" "" "autosuggest accept_word: clears POSTDISPLAY at end"
+
+LBUFFER="git "; RBUFFER=""; BUFFER="$LBUFFER"; CURSOR=${#LBUFFER}
+_FINSH_SUGGESTION_NEEDLE=""
+_finsh_update_suggestion
+_finsh_autosuggest_accept
+_assert_equal "$LBUFFER" "git checkout main" "autosuggest accept: accepts full suggestion"
+_assert_equal "$POSTDISPLAY" "" "autosuggest accept: clears POSTDISPLAY"
+
+_FINSH_SHOW_MODE=1; _FINSH_CANDS=( "a" "b" )
+_finsh_accept_line
+_assert_equal "$_FINSH_SHOW_MODE" "0" "accept-line: resets show mode state"
+_assert_empty "${_FINSH_CANDS[@]}" "accept-line: clears candidates"
+fc -P
+
+print "\n── show mode live refilter & mid-line RBUFFER preservation"
+_FINSH_CANDS_PATH=1
+_FINSH_PATH_DIR="$_tmp_extra"
+_FINSH_SHOW_MODE=1
+_FINSH_SHOW_POOL=( "sub dir" "plain.txt" "other" )
+_FINSH_CANDS=( 'sub\ dir' 'plain.txt' 'other' )
+_FINSH_SHOW_WORD_PFX=""
+_FINSH_PFX="cat "
+_FINSH_RBUF=" | grep x"
+LBUFFER='cat sub\ '
+RBUFFER=" | grep x"
+LASTWIDGET="self-insert"
+_ZLE_MESSAGE=""
+_finsh_pre_redraw
+_assert_equal "$_ZLE_MESSAGE" "sub dir/" "show-mode refilter: unquotes escaped space in path mode"
+_assert_equal "${_FINSH_CANDS[1]}" 'sub\ dir' "show-mode refilter: keeps quoted candidate"
+
+# Backspace past prefix exits show mode cleanly
+LBUFFER="ca"
+_finsh_pre_redraw
+_assert_equal "$_FINSH_SHOW_MODE" "0" "show-mode exit: backspacing into prefix exits show mode"
+_assert_empty "${_FINSH_CANDS[@]}" "show-mode exit: clears candidates"
+
+# Mid-line completion keeps _FINSH_RBUF through show -> cycle -> advance
+_FINSH_SHOW_MODE=0; _FINSH_CANDS=(); LASTWIDGET=""
+LBUFFER="git ch"; RBUFFER="eck --stat"
+BUFFER="${LBUFFER}${RBUFFER}"; CURSOR=${#LBUFFER}
+_FINSH_SHOW_MODE=1
+_FINSH_PFX="git "
+_FINSH_RBUF=" --stat"
+_FINSH_CANDS=( "checkout" "cherry-pick" )
+_FINSH_CANDS_PATH=0
+_FINSH_IDX=0
+_finsh_complete
+_assert_equal "${LBUFFER}${RBUFFER}" "git checkout --stat" "mid-line show->cycle: preserves _FINSH_RBUF"
+LASTWIDGET="_finsh_complete"
+_finsh_complete
+_assert_equal "${LBUFFER}${RBUFFER}" "git cherry-pick --stat" "mid-line cycle advance: preserves _FINSH_RBUF"
+
+print "\n── _finsh_show_candidates: non-path quotes preserved"
+_FINSH_CANDS_PATH=0
+_FINSH_PATH_DIR=""
+_FINSH_CANDS=( 'foo\bar' '"quoted"' )
+_FINSH_TOTAL=2
+_FINSH_IDX=0
+COLUMNS=80
+_finsh_show_candidates
+_assert_equal "$_ZLE_MESSAGE" 'foo\bar  "quoted"' "show_candidates: non-path items keep backslashes and quotes"
+
+unfunction zle
+builtin cd "$_saved_pwd"
+command rm -rf "$_tmp_extra"
 
 # Summary
 # ─────────────────────────────────────────────────────────────────────────────
